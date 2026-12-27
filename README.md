@@ -8,16 +8,50 @@ Write-up of the light and audio sync work: https://claude.ai/artifact/Wh88qSULsg
 
 ## Run
 
-    sudo python3 kbviz.py live --lookahead-ms 80 -v    # music delayed 60 ms so flashes land on the sound
+    sudo python3 kbviz.py live --lookahead-ms 140 -v   # music delayed 120 ms so flashes land on the sound
+    sudo python3 kbviz.py live --lookahead-ms 80 -v    # 60 ms delay: less lag against video, weaker hit selection
     sudo python3 kbviz.py live -v                      # no delay, flashes trail the sound
+    sudo python3 kbviz.py live --lookahead-ms 140 --backlight on   # backlight rests on, a beat blinks it off
     sudo python3 kbviz.py demo                         # built-in pattern, no audio
 
 Stop it with SIGTERM or Ctrl-C. It restores the keyboard LEDs and the default audio output.
 `--output-latency-ms` (default 20) is the speaker latency, calibrated on the internal speakers at a 512-sample PipeWire buffer.
+The `-v` line shows the buffer the output is running at and says so when it is not 512.
+
+Which sound gets the flash: flashes stay at least 90 ms apart. Onsets within 30 ms count as one event, lit at the
+first one's time with the larger strength. A later onset inside the 90 ms takes the flash from the earlier one
+only if it is at least 1.3 times as strong and the earlier flash has not fired. At 140 ms look-ahead that covers
+gaps up to 80 ms; at 80 ms it covers about 40 ms.
+
+`--events FILE` writes one JSON line per detected onset (with what was done to it: scheduled, merged, replaces,
+spacing), per flash (tick, intended time, write lateness and duration, ticks on, dark ticks before), per booked
+strike dropped later, and for the audio settings (delay measured, output buffer and rate).
+`measure/events.py FILE` summarises one.
+
+`--backlight on` turns the display over: the backlight is lit between sounds and in silence, and each beat blinks
+it off for as long as it would otherwise have been lit, two ticks at least. The default, `off`, is dark between
+sounds with a flash on each beat; in silence it is steady on unless `--dark-when-silent` is given.
+
+## Panel indicator
+
+`kbviz-tray.py` puts an icon in the GNOME panel (GTK 3 and the Ayatana indicator library, shown by the
+AppIndicator shell extension). Its menu has the on/off switch, the backlight's resting state, whether it stays lit
+in silence, the amount of music delay, and start at login. On means the engine is running; off means it is not,
+so the music delay is gone as well.
+
+    ./kbviz-tray.py --install        # add "Keyboard Light" to the application menu
+    ./kbviz-tray.py                  # start it; a second start never opens a second icon
+    ./kbviz-tray.py --on | --off | --toggle | --status | --quit
+
+It starts the engine with `sudo -n`, so sudo must not ask for a password. If the engine ends on its own it is
+restarted up to three times, then the menu shows why it stopped. The engine gets `--while-pid` with the
+indicator's process id and exits when that process is gone. Settings are in `~/.config/kbviz/settings.json`;
+start at login is a file in `~/.config/autostart`.
 
 ## Layout
 
 - `kbviz.py`: the engine.
+- `kbviz-tray.py`: the panel indicator.
 - `test/`: the 20 s test track (WAV and MP3) and the source of its web page.
 - `measure/`: capture and analysis scripts behind the timing figures. Most take the `measure` folder as the
   first argument and a capture prefix such as `measure/captures/t3` as the second.
@@ -37,6 +71,12 @@ Sync checks: `synctest.py` and `exp7.py` with `camsync.py` (click track, runs `l
 `tt_run.sh` with `tt_watch.py` and `tt_an.py` (test track, runs `t0`, `t2`, `t3`; `t3` is the external player).
 
 Test track: `synth.py` generates it and holds the event list. `offline.py` prints what the detector makes of it.
+
+Hit selection, without sound: `trials.py` writes a 26 s stream of onset pairs (hat then snare at several gaps and
+the like) with its truth list, `feed.py` pipes it into `kbviz.py live --stdin` in real time, and `events.py` reports
+what each trial got (runs `sel-0`, `sel-80`, `sel-140`). `drumsync.py` takes a playback volume as an optional
+fourth argument; at 0.15 the hi-hats were too quiet to be detected. Runs `d80` and `d140` are the drum
+track after these changes.
 
 Earlier work on the tick period and the rendering, not rerun since the engine changed: `exp1.py` to `exp6.py`,
 `verify.py`, `eye.py`, `render.py`, `kbpwm.py`, `chunks.py`, runs `e1` to `e10`, `sq50`, `t`.

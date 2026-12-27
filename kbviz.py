@@ -6,16 +6,29 @@ one on/off decision per tick. Brightness is rendered by flash length (short flas
 diffusion on the fade-out, gated so a tail ends cleanly instead of strobing.
 
     sudo python3 kbviz.py live                       react to whatever is playing on the default audio output
-    sudo python3 kbviz.py live --lookahead-ms 80     same, with the music delayed so light and sound coincide
+    sudo python3 kbviz.py live --lookahead-ms 140    same, with the music delayed so light and sound coincide
     sudo python3 kbviz.py demo                       play the built-in 16 second pattern
 
 Root is needed for the keyboard's raw HID node. In live mode the audio is captured by pw-record, run as the user
 who called sudo.
 
+--backlight on turns the display over: the backlight rests on, in silence too, and each beat blinks it off for as
+long as it would otherwise have been lit (two ticks at least). The timing is the same.
+
 Look-ahead: without it a flash can only start after the sound has been detected, so it trails the music by a
 variable amount (more when a dark gap has to come first). With --lookahead-ms the default output is replaced, for
 as long as this runs, by a virtual output that delays the sound. Every flash is then scheduled for the instant its
 sound leaves the speakers, and the dark gap before a re-strike falls ahead of the beat instead of after it.
+
+Which sound gets the flash: flashes are kept at least 90 ms apart. Onsets within 30 ms of each other count as one
+event, lit at the first one's time with the larger strength. A later onset inside the 90 ms takes the flash from
+the earlier one only if it is clearly stronger and the earlier flash has not fired yet. That needs look-ahead:
+140 ms covers the whole 90 ms, 80 ms only about the first 40.
+
+--events FILE writes one JSON line for every detected onset (and what was done with it), every flash, every hit
+dropped later, and the audio settings.
+
+kbviz-tray.py puts an on/off switch for live mode in the desktop panel.
 """
 import argparse, array, ctypes, glob, json, math, os, shutil, signal, subprocess, sys, time
 
@@ -24,9 +37,33 @@ LATCH = 5.7e-3               # mean time from starting a write to the light chan
 VIDPID = '0003:0000C0F4:000007F5'
 RATE = 16000                 # audio analysis sample rate
 BLOCK = 165                  # samples per analysis block, about one tick
-LOOPBACK_BIAS = 0.022        # first guess: delayed audio reaches the real output this much sooner than the delay setting;
-                             # the true figure depends on PipeWire's graph order, so it is measured while running
+GATE = 0.33                  # a fade is shown down to this level, then cut
 DELAY_SINK = 'kbviz_delayed'
+SPACING = 0.09               # flashes are kept this far apart: never more than about 11 a second
+MERGE = 0.03                 # onsets closer than this are one event: first one's time, larger strength
+STRONGER = 1.3               # a later hit inside the spacing takes the flash only if it is this many times stronger
+CAL_QUANTUM = 512            # PipeWire buffer size at which the default speaker latency was measured
+
+
+def give_to_caller(path):
+    """A file written under sudo goes to the user who called it."""
+    if os.geteuid() == 0 and os.environ.get('SUDO_UID'):
+        os.chown(path, int(os.environ['SUDO_UID']), int(os.environ.get('SUDO_GID', -1)))
+
+
+class EventLog:
+    """--events: one JSON object per line. Records queue in memory and are written about once a second, right after
+    an LED write, so the file never sits between a decision and its write. Without a path it does nothing."""
+    def __init__(self, path=None):
+        self.f = open(path, 'w') if path else None; self.q = []
+        if self.f: give_to_caller(path)
+    def add(self, ev, **kw):
+        if self.f: self.q.append({'ev': ev, **kw})
+    def flush(self):
+        if self.f and self.q:
+            self.f.write(''.join(json.dumps(r, separators=(',', ':')) + '\n' for r in self.q)); self.f.flush(); self.q.clear()
+    def close(self):
+        if self.f: self.flush(); self.f.close(); self.f = None
 
 
 class Keyboard:
@@ -50,7 +87,7 @@ class Keyboard:
 
 class Modulator:
     """Error diffusion on linear light; below the gate the tail is cut so it never thins out into visible strobing."""
-    def __init__(self, gate=0.33): self.gate = gate; self.err = 0.0
+    def __init__(self, gate=GATE): self.gate = gate; self.err = 0.0
     def step(self, d):
         if d < self.gate: self.err = 0.0; return 0
         if d > 0.93: self.err = 0.0; return 1
@@ -65,48 +102,69 @@ class Envelope:
     While idle (no audio) the light is simply on, like a normal backlight.
 
     hit() strikes now (the gap, if needed, delays the flash). schedule() books a strike for a future tick, so the
-    gap can be placed ahead of it and the flash lands exactly on that tick."""
-    def __init__(self, tick=TICK):
+    gap can be placed ahead of it and the flash lands exactly on that tick; replace() hands a booked strike to a
+    later hit. After each step(), onset is (hit id, strength, ticks on, dark ticks before) on the tick a flash
+    lights up, else None."""
+    def __init__(self, tick=TICK, ev=None, lit=False):
         self.tick = tick; self.n = 0; self.gap = 0; self.hold = 0; self.level = 0.0; self.tau = 0.05
+        self.least = 2 if lit else 1                       # shown inverted, a one-tick dip in a lit backlight is hard to see
         self.glow = 0.0; self.idle = False; self.recent = 0.0; self.age = 99; self.strength = 0.0
-        self.pending = []                                  # [tick to flash on, strength, accepted]
-    def _strike(self, s):
-        self.hold = max(1, round(6 * s))                   # 1..6 ticks: a lone tick reads about 60% bright, 5+ reads full
+        self.pending = []                                  # [tick to flash on, strength, state, hit id]
+        self.ev = ev or EventLog(); self.why = ''          # state: booked, set (gap decided), fired, drowned, replaced
+        self.fresh = None; self.onset = None; self.dark = 0; self.cur = None
+    def _strike(self, s, hid=None):
+        self.hold = max(self.least, round(6 * s))          # 1..6 ticks: a lone tick reads about 60% bright, 5+ reads full
         self.level = 1.0 if s >= 0.3 else 0.0              # weak hits are a bare spark with no tail
         self.tau = 0.030 + 0.090 * s
-        self.age = 0; self.strength = s
-    def hit(self, s):
+        self.age = 0; self.strength = s; self.cur = hid; self.fresh = (hid, s)
+    def hit(self, s, hid=None):
+        """Strike now. False, with the reason in why, if a dark gap is running or a stronger flash is still up."""
         s = max(0.0, min(1.0, s))
-        if s < self.level * 0.8 or self.gap: return False
+        if self.gap: self.why = 'gap'; return False
+        if self.level >= GATE and s < self.level * 0.8: self.why = 'drowned'; return False     # a stronger flash is still lit
         self.gap = 3 if self.recent > 0.3 else 0           # 31 ms of dark dips full light to ~0.6 perceived, glow to ~0.4
-        self._strike(s)
+        self._strike(s, hid)
         return True
-    def schedule(self, n_on, s):
-        self.pending.append([n_on, max(0.0, min(1.0, s)), False])
+    def schedule(self, n_on, s, hid=None):
+        h = [n_on, max(0.0, min(1.0, s)), 'booked', hid]; self.pending.append(h)
+        return h
+    def replace(self, old, n_on, s, hid=None):
+        """Hand a booked strike that has not fired to a later, stronger hit. If the dark gap ahead of the old one
+        has begun, it runs on to the new strike: one longer dip instead of two."""
+        gapped = old[2] == 'set' and self.gap > 0
+        self.pending.remove(old); old[2] = 'replaced'
+        h = self.schedule(n_on, s, hid)
+        if gapped: h[2] = 'set'; self.gap = max(self.gap, n_on - self.n)
+        return h
     def boost(self, s):
         """The hit that just started turned out louder than it first looked: lengthen it without a new strike."""
         s = max(0.0, min(1.0, s))
         if self.age > 3 or s <= self.strength: return
-        self.hold = max(self.hold, max(1, round(6 * s)) - self.age)
+        self.hold = max(self.hold, max(self.least, round(6 * s)) - self.age)
         if s >= 0.3: self.level = 1.0
         self.tau = 0.030 + 0.090 * s; self.strength = s
+        self.ev.add('boost', id=self.cur, n=self.n, s=round(s, 3))
     def step(self):
+        self.onset = None
         if self.pending:
             keep = []
             for h in self.pending:
                 lead = h[0] - self.n
-                if not h[2] and lead <= 3:                 # decide once, where the gap would have to begin
+                if h[2] == 'booked' and lead <= 3:         # decide once, where the gap would have to begin
                     left = self.level * math.exp(-max(0, lead - self.hold) * self.tick / self.tau)   # level when the flash is due
-                    if h[1] < left * 0.8 and not self.gap: continue              # drowned by a stronger flash still up
-                    h[2] = True
+                    if left >= GATE and h[1] < left * 0.8 and not self.gap:      # drowned by a stronger flash still lit
+                        h[2] = 'drowned'; self.ev.add('drop', id=h[3], n=self.n, why='drowned'); continue
+                    h[2] = 'set'
                     if self.recent > 0.3 and lead > 0: self.gap = lead
-                if lead <= 0: self.gap = 0; self._strike(h[1])
+                if lead <= 0: self.gap = 0; h[2] = 'fired'; self._strike(h[1], h[3])
                 else: keep.append(h)
             self.pending = keep
-        if self.gap: self.gap -= 1; d = 0.0
-        elif self.hold: self.hold -= 1; d = 1.0
+        if self.gap: self.gap -= 1; self.dark += 1; d = 0.0
+        elif self.hold:
+            if self.fresh: self.onset = self.fresh + (self.hold, self.dark); self.fresh = None
+            self.hold -= 1; self.dark = 0; d = 1.0
         else:
-            self.level *= math.exp(-self.tick / self.tau)
+            self.level *= math.exp(-self.tick / self.tau); self.dark = 0
             d = 1.0 if self.idle else max(self.level, self.glow)
         self.recent = 0.6 * self.recent + 0.4 * d; self.age += 1; self.n += 1
         return d
@@ -137,7 +195,9 @@ class Band:
 
 class AudioFollower:
     """Mono 16 kHz samples in, one block at a time. feed() returns (hit strength, boost, sample index of the onset
-    within the block); the glow and idle states are attributes."""
+    within the block); the glow and idle states are attributes. A hit inside the 90 ms spacing of the last one is
+    not returned: its strength is left in spaced (with since, the time from the last hit), and the caller may
+    still flash it and say so with take()."""
     def __init__(self):
         self.a_lo = 1 - math.exp(-2 * math.pi * 150 / RATE)      # bass: two cascaded one-pole low-passes at 150 Hz
         self.a_hi = 1 - math.exp(-2 * math.pi * 2500 / RATE)     # treble: what is left above a 2.5 kHz low-pass
@@ -148,6 +208,13 @@ class AudioFollower:
         self.t = 0.0; self.last_hit = -1e9; self.hits = []
         self.slow = -90.0; self.tpeak = -30.0; self.fpeak = -30.0; self.quiet = 1e9
         self.glow = False; self.idle = True; self.level_db = -120.0
+        self.spaced = 0.0; self.since = 0.0; self.band = None
+    def take(self, t, instead):
+        """The caller flashes a spaced hit (detected at follower time t) after all: instead of the last hit, or
+        because that one never lit up."""
+        self.last_hit = t
+        if instead and self.hits: self.hits[-1] = t
+        else: self.hits.append(t)
     def feed(self, x):
         n = len(x); dt = n / RATE; self.t += dt
         a, b = self.a_lo, self.a_hi; l1, l2, m1 = self.l1, self.l2, self.m1
@@ -164,9 +231,11 @@ class AudioFollower:
         loudness = max(0.0, min(1.0, (tot - (self.fpeak - 20)) / 20))      # mid-band hits are rated by overall loudness
         res = (self.low.update(el, self.t, dt), self.mid.update(em, self.t, dt, loudness), self.high.update(eh, self.t, dt))
         s = max(r[0] for r in res); boost = max(r[1] for r in res)
-        if s and self.t - self.last_hit < 0.09: s = 0.0            # never more than about 11 flashes a second
+        self.band = ('low', 'mid', 'high')[max(range(3), key=lambda i: res[i][0])] if s else None
+        self.spaced = 0.0; self.since = self.t - self.last_hit
+        if s and self.since < SPACING: self.spaced, s = s, 0.0      # never more than about 11 flashes a second
         idx = 0
-        if s:                                                       # where in the block the sound starts
+        if s or self.spaced:                                        # where in the block the sound starts
             thr = 0.3 * max(max(x), -min(x))
             idx = next((i for i, v in enumerate(x) if v > thr or v < -thr), 0)
         # idle: three seconds of silence hands the light back as a plain backlight
@@ -189,39 +258,50 @@ def wait_until(t):
         if d > 0.0004: time.sleep(d - 0.0003)
 
 
-def run(source, tick=TICK, log=None, report=False):
+def run(source, tick=TICK, log=None, report=False, ev=None, kb=None, lit=False):
     """source(n, t, t_abs) is called shortly before each tick with the tick number, the time since start and the
-    absolute (monotonic) time the tick will be written; it returns the Envelope to sample, or None to stop."""
-    kb = Keyboard(); mod = Modulator(); bits = []; cur = None; late = 0; worst = 0.0; writes = 0
-    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    absolute (monotonic) time the tick will be written; it returns the Envelope to sample, or None to stop.
+    lit: the backlight rests on, and what would be light is shown as dark."""
+    kb = kb or Keyboard(); mod = Modulator(); bits = []; cur = None; late = 0; worst = 0.0; writes = 0; n = 0
+    ev = ev or EventLog()
     try: os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(5))
     except OSError: pass
     t0 = time.monotonic() + 0.05
+    ev.add('clock', t0=round(t0, 6), tick=tick)            # tick n is written at t0 + n * tick (monotonic clock)
     try:
-        n = 0
         while True:
             wait_until(t0 + n * tick - 0.0035)             # decide as late as possible so audio is fresh
             env = source(n, n * tick, t0 + n * tick)
             if env is None: break
             b = mod.step(env.step())
+            if lit: b = 1 - b
             if log: bits.append(b)
             wait_until(t0 + n * tick)
+            lt = took = None
             if b != cur:
-                lt = time.monotonic() - (t0 + n * tick); writes += 1
+                ts = time.monotonic(); lt = ts - (t0 + n * tick); writes += 1
                 if lt > 0.0004: late += 1
                 if lt > worst: worst = lt
                 kb.set(b); cur = b
+                took = time.monotonic() - ts
+            if ev.f:
+                o = env.onset                              # a flash lights up on this tick
+                if o: ev.add('flash', id=o[0], n=n, t=round(t0 + n * tick, 6), s=round(o[1], 3), on_ticks=o[2], dark_ticks=o[3],
+                             late_us=None if lt is None else round(lt * 1e6), write_us=None if took is None else round(took * 1e6))
+                if n % 97 == 96: ev.flush()
             n += 1
     except KeyboardInterrupt:
         pass
     finally:
         kb.restore()
         if report: print(f'{writes} LED writes, {late} started more than 0.4 ms late (worst {worst * 1000:.2f} ms)', file=sys.stderr)
+        ev.add('end', n=n, writes=writes, late=late, worst_us=round(worst * 1e6)); ev.flush()
         if log:
             with open(log, 'w') as f: f.write(f'{t0:.6f} {tick:.9f}\n' + ''.join(map(str, bits)) + '\n')
+            give_to_caller(log)
 
 
-def demo_source(tick):
+def demo_source(tick, lit=False):
     ev = [(0.3 + 0.5 * i, s) for i, s in enumerate((0.15, 0.3, 0.45, 0.6, 0.7, 0.8, 0.9, 1.0))]      # strength scale
     for bar in range(4):                                                                                # 120 BPM groove
         b0 = 4.8 + bar * 2.0
@@ -230,7 +310,7 @@ def demo_source(tick):
         if bar == 3: ev += [(b0 + 1.625, 0.5), (b0 + 1.75, 0.6), (b0 + 1.875, 0.8)]
     glow = (13.2, 16.2)                                                                                 # sustained glow with accents
     ev += [(13.7 + 0.5 * i, 0.9) for i in range(5)]
-    ev.sort(); env = Envelope(tick); i = 0
+    ev.sort(); env = Envelope(tick, None, lit); i = 0
     def source(n, t, t_abs):
         nonlocal i
         if t > 16.6: return None
@@ -282,11 +362,58 @@ def find_sinks():
     return out
 
 
+def default_sink():
+    info = user_out(['wpctl', 'inspect', '@DEFAULT_AUDIO_SINK@'])
+    return next((l.split('"')[1] for l in info.splitlines() if 'node.name' in l and '"' in l), None)
+
+
+class OutputWatch:
+    """Buffer size (quantum) and rate the real output is running at, read from a running `pw-top -b`. The speaker
+    latency was calibrated at one buffer size and moves by one buffer length when that changes."""
+    def __init__(self, sink):
+        self.sink = sink.encode() if sink else None; self.q = self.rate = 0; self.buf = b''; self.proc = None
+        if self.sink and shutil.which('pw-top'):
+            cmd = (['stdbuf', '-oL'] if shutil.which('stdbuf') else []) + ['pw-top', '-b']
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, **as_user())
+            os.set_blocking(self.proc.stdout.fileno(), False)
+    def poll(self):
+        """Take in what pw-top has printed since the last call; True when the buffer size or rate changed."""
+        if not self.proc: return False
+        try: self.buf += os.read(self.proc.stdout.fileno(), 1 << 16)
+        except BlockingIOError: return False
+        *lines, self.buf = self.buf.split(b'\n')
+        changed = False
+        for l in lines:
+            f = l.split()
+            if len(f) > 4 and f[-1] == self.sink and f[2].isdigit() and int(f[2]) > 0 and f[3].isdigit():
+                now = (int(f[2]), int(f[3]))
+                if now != (self.q, self.rate): self.q, self.rate = now; changed = True
+        return changed
+    def close(self):
+        if self.proc: self.proc.terminate()
+
+
+def loopback_setting(extra, rate=48000, max_quantum=2048):
+    """The pw-loopback --delay setting that delays the sound by `extra` seconds.
+
+    pw-loopback delivers less than its setting. Measured on PipeWire 1.6.2: settings of 82, 142, 163.2 and 172.5 ms
+    gave 60.1, 98.9, 120.2 and 129.3 ms. That is the setting minus 21.33, 42.67, 42.67 and 42.67 ms, minus 0.55 ms
+    each time: the loopback asks for a buffer of a third of its delay, rounded down to a power of two (2048
+    samples at most), and shortens its delay line by that buffer, while this program's captures keep the real
+    buffer at 512 samples. One start gave a buffer (10.7 ms) more delay than this predicts; none gave less.
+    The delay actually in effect is measured while running, so an error here only changes how much look-ahead
+    there is, not where the flashes land."""
+    for q in (64, 128, 256, 512, 1024, 2048):
+        setting = extra + q / rate + 0.00055
+        asked = max(1, int(setting * rate / 3))
+        if min(max_quantum, 1 << (asked.bit_length() - 1)) == q: return setting
+    return extra + max_quantum / rate + 0.00055
+
+
 def start_delay(delay_s):
     """Insert a virtual output that plays into the current default output after delay_s, and make it the default.
     Returns what stop_delay() needs to undo it."""
-    info = user_out(['wpctl', 'inspect', '@DEFAULT_AUDIO_SINK@'])
-    name = next((l.split('"')[1] for l in info.splitlines() if 'node.name' in l and '"' in l), None)
+    name = default_sink()
     sinks = find_sinks(); old = next((s for s in sinks if s[1] == name), None)
     if not old: sys.exit('could not identify the default audio output')
     if name == DELAY_SINK: sys.exit('the delayed output from another kbviz run is still the default; stop that run first')
@@ -296,14 +423,17 @@ def start_delay(delay_s):
          '--capture-props', '{ media.class = Audio/Sink node.name = %s node.description = "%s (delayed for keyboard lights)" }' % (DELAY_SINK, desc),
          '--playback-props', '{ node.name = %s.out }' % DELAY_SINK],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **as_user())
-    for _ in range(40):
-        time.sleep(0.1)
-        new = next((s for s in find_sinks() if s[1] == DELAY_SINK), None)
-        if new: break
-    else:
-        proc.terminate(); sys.exit('the delayed output did not appear')
-    user_out(['wpctl', 'set-default', str(new[0])])
-    return proc, old[0], name
+    state = proc, old[0], name
+    try:
+        for _ in range(40):
+            time.sleep(0.1)
+            new = next((s for s in find_sinks() if s[1] == DELAY_SINK), None)
+            if new: break
+        else: sys.exit('the delayed output did not appear')
+        user_out(['wpctl', 'set-default', str(new[0])])
+    except BaseException:                                  # also a stop signal that arrives during start-up
+        stop_delay(state); raise
+    return state
 
 
 def stop_delay(state):
@@ -312,6 +442,27 @@ def stop_delay(state):
         user_out(['wpctl', 'set-default', str(old_id)])    # hand playback back first, then remove the virtual output
         time.sleep(0.2)
     proc.terminate()
+
+
+class DelayTracker:
+    """The delay of the delayed output, measured: an onset heard in the delayed audio is matched to the onsets
+    heard earlier in the undelayed audio. The delay is the median of the last 25 matches."""
+    def __init__(self, guess): self.delay = guess; self.seen = []; self.stray = []
+    def add(self, t_late, early):
+        """Take in one onset of the delayed audio; True if it gave a measurement."""
+        d = self.delay; tol = 0.008 if len(self.seen) >= 5 else 0.03
+        m = [t_late - e for e in early if abs(t_late - e - d) < tol]
+        if m:
+            self.seen.append(min(m, key=lambda v: abs(v - d))); del self.seen[:-25]; self.stray.clear()
+        elif len(self.seen) >= 5:
+            w = [t_late - e for e in early if abs(t_late - e - d) < 0.03]
+            if not w: return False
+            self.stray.append(min(w, key=lambda v: abs(v - d))); del self.stray[:-6]
+            if len(self.stray) < 6 or max(self.stray) - min(self.stray) > 0.002: return False
+            self.seen = self.stray; self.stray = []        # the same other delay six times running: the output's delay changed
+        else: return False
+        self.delay = sorted(self.seen)[len(self.seen) // 2]
+        return True
 
 
 class Stream:
@@ -346,70 +497,110 @@ class Stream:
         if self.proc: self.proc.terminate()
 
 
-def live_source(args, tick, target, look, ref_target=None, guess=0.0):
+def live_source(args, tick, target, look, ref_target=None, guess=0.0, ev=None, sink=None):
     """look: seconds from a sound reaching this program to its flash. With ref_target (the real output behind the
     delay), look is measured instead: the same onsets are timed in the delayed audio, and the speakers' own latency
-    is added."""
+    is added. sink names the real output, whose buffer size is watched."""
+    ev = ev or EventLog()
     main = Stream(sys.stdin.fileno() if args.stdin else open_capture(target))
     ref = Stream(open_capture(ref_target, 'kbviz-ref')) if ref_target else None
+    watch = OutputWatch(sink)
     out_lat = args.output_latency_ms / 1000
-    fol = AudioFollower(); reffol = AudioFollower() if ref else None; env = Envelope(tick)
-    stat = {'hits': 0, 'next': 1.0, 'blocks': 0, 'peak': -120.0, 'rushed': 0}
+    lit = args.backlight == 'on'
+    fol = AudioFollower(); reffol = AudioFollower() if ref else None; env = Envelope(tick, ev, lit)
+    stat = {'hits': 0, 'next': 1.0, 'blocks': 0, 'peak': -120.0, 'rushed': 0, 'id': 0, 'state': None, 'delay': None}
     early = []          # onset times seen in the undelayed audio, waiting to be matched in the delayed audio
-    delays = []         # recent measurements of the delay between the two
-    cal = {'look': look, 'delay': guess}
+    trk = DelayTracker(guess)
+    cal = {'look': look}
     pend = None         # look-ahead: a hit held back one block so a louder second reading can be folded in
+    last = None         # look-ahead: the strike booked for the latest accepted hit...
+    last_t = -1e9       # ...and when that hit's sound arrived
+    def onset(t_on, s, n, spaced):
+        stat['id'] += 1
+        return {'id': stat['id'], 't': t_on, 's': s, 'band': fol.band, 'n': n, 'spaced': spaced, 'ft': fol.t}
+    def note(p, n, action, **kw):
+        ev.add('onset', id=p['id'], t=round(p['t'], 6), s=round(p['s'], 3), band=p['band'], n=n, action=action, **kw)
     def commit(p, n, t_abs):
         # light the keyboard when the sound of this onset leaves the speakers
-        n_on = round((p[0] + cal['look'] - LATCH - (t_abs - n * tick)) / tick)
-        if n_on < n + 3: stat['rushed'] += 1               # detected too late for a full gap ahead of the beat
-        env.schedule(max(n_on, n), p[1]); stat['hits'] += 1
+        nonlocal last, last_t
+        n_on = round((p['t'] + cal['look'] - LATCH - (t_abs - n * tick)) / tick)
+        lead = n_on - n; n_on = max(n_on, n)
+        info = dict(n_on=n_on, lead=lead, look_ms=round(cal['look'] * 1000, 2))
+        if p['spaced'] and last is not None and last[2] != 'drowned':      # inside the spacing of a hit that lit or will light
+            open_ = last[2] in ('booked', 'set')                           # its flash has not fired: it can still be changed
+            gap_ms = round((p['t'] - last_t) * 1000, 1)
+            if open_ and p['t'] - last_t < MERGE:                          # one event: first time, larger strength
+                last[1] = max(last[1], min(1.0, p['s']))
+                note(p, n, 'merged', into=last[3], gap_ms=gap_ms); return
+            if not (open_ and p['s'] >= STRONGER * last[1]):
+                note(p, n, 'spacing', after=last[3], gap_ms=gap_ms); return
+            note(p, n, 'replaces', other=last[3], gap_ms=gap_ms, **info)
+            ev.add('drop', id=last[3], n=n, why='replaced', by=p['id'])
+            last = env.replace(last, n_on, p['s'], p['id']); fol.take(p['ft'], True)
+        else:
+            last = env.schedule(n_on, p['s'], p['id']); stat['hits'] += 1
+            if p['spaced']: fol.take(p['ft'], False)
+            note(p, n, 'scheduled', **info)
+        last_t = p['t']
+        if lead < 3: stat['rushed'] += 1                   # detected too late for a full gap ahead of the beat
     def source(n, t, t_abs):
         nonlocal pend
         main.read()
         if main.eof:
             print('audio capture ended', file=sys.stderr); return None
-        best = boost = 0.0
+        cand = None; boost = 0.0
         for x, t_blk in main.blocks():
             h, b, idx = fol.feed(x); stat['blocks'] += 1
             if fol.level_db > stat['peak']: stat['peak'] = fol.level_db
+            c = h or fol.spaced
             if look:
                 if pend:
-                    if b > pend[1]: pend[1] = b
+                    if b > pend['s']: pend['s'] = b
                     commit(pend, n, t_abs); pend = None
-                if h:
-                    pend = [t_blk + idx / RATE, h, n]
-                    if ref: early.append(pend[0]); del early[:-12]
-            else:
-                best = max(best, h); boost = max(boost, b)
+                if c:
+                    pend = onset(t_blk + idx / RATE, c, n, not h)
+                    if ref: early.append(pend['t']); del early[:-12]
+            else:                                          # no look-ahead: a flash that has started cannot be given away
+                boost = max(boost, b)
+                if h: cand = onset(t_blk + idx / RATE, h, n, False)
+                elif c:
+                    p = onset(t_blk + idx / RATE, c, n, True)
+                    if fol.since < MERGE: boost = max(boost, c); note(p, n, 'merged')
+                    else: note(p, n, 'spacing')
         if look:
-            if pend and n - pend[2] >= 2: commit(pend, n, t_abs); pend = None
-        elif best:
-            if env.hit(max(best, boost)): stat['hits'] += 1
+            if pend and n - pend['n'] >= 2: commit(pend, n, t_abs); pend = None
+        elif cand:
+            cand['s'] = max(cand['s'], boost)
+            if env.hit(cand['s'], cand['id']): stat['hits'] += 1; note(cand, n, 'struck')
+            else: note(cand, n, env.why)
         elif boost: env.boost(boost)
         if ref:
             ref.read()
             for x, t_blk in ref.blocks(2):
                 h, b, idx = reffol.feed(x)
-                if not h: continue
-                t_late = t_blk + idx / RATE; tol = 0.008 if len(delays) >= 5 else 0.03
-                m = [t_late - e for e in early if abs(t_late - e - cal['delay']) < tol]
-                if m:
-                    delays.append(min(m, key=lambda d: abs(d - cal['delay']))); del delays[:-25]
-                    cal['delay'] = sorted(delays)[len(delays) // 2]
-                    cal['look'] = cal['delay'] + out_lat
+                if not (h or reffol.spaced): continue
+                if trk.add(t_blk + idx / RATE, early):
+                    cal['look'] = trk.delay + out_lat
+                    if stat['delay'] is None or abs(trk.delay - stat['delay']) >= 0.0002:
+                        stat['delay'] = trk.delay; ev.add('delay', n=n, ms=round(trk.delay * 1000, 2), samples=len(trk.seen))
         env.glow = 0.5 if (fol.glow and not args.no_glow) else 0.0
-        env.idle = fol.idle and not args.dark_when_silent
-        if args.verbose and t >= stat['next']:
-            state = 'idle' if fol.idle else 'glow' if fol.glow else 'active'
-            extra = f'  rushed {stat["rushed"]}' if look else ''
-            if ref: extra += f'  music delay {cal["delay"] * 1000:.1f} ms ({len(delays)} measurements)'
-            print(f'{t:7.1f}s  peak level {stat["peak"]:6.1f} dB  hits/s {stat["hits"]:2d}  audio blocks/s {stat["blocks"]:3d}  {state}{extra}', file=sys.stderr, flush=True)
+        env.idle = fol.idle and not args.dark_when_silent and not lit     # resting on: silence is level 0, which is shown lit
+        state = 'idle' if fol.idle else 'glow' if fol.glow else 'active'
+        if state != stat['state']: stat['state'] = state; ev.add('state', n=n, state=state)
+        if t >= stat['next']:
+            if args.while_pid and not os.path.exists(f'/proc/{args.while_pid}'):
+                print(f'process {args.while_pid} is gone', file=sys.stderr); return None
+            if watch.poll(): ev.add('audio', n=n, quantum=watch.q, rate=watch.rate)
+            if args.verbose:
+                extra = f'  rushed {stat["rushed"]}' if look else ''
+                if ref: extra += f'  music delay {trk.delay * 1000:.1f} ms ({len(trk.seen)} measurements)'
+                if watch.q: extra += f'  buffer {watch.q}' + ('' if watch.q == CAL_QUANTUM else f' (speaker latency was calibrated at {CAL_QUANTUM})')
+                print(f'{t:7.1f}s  peak level {stat["peak"]:6.1f} dB  hits/s {stat["hits"]:2d}  audio blocks/s {stat["blocks"]:3d}  {state}{extra}', file=sys.stderr, flush=True)
             stat['hits'] = stat['blocks'] = stat['rushed'] = 0; stat['peak'] = -120.0; stat['next'] += 1.0
         if args.seconds and t >= args.seconds: return None
         return env
     def close():
-        main.close()
+        main.close(); watch.close()
         if ref: ref.close()
     return source, close
 
@@ -419,35 +610,53 @@ def main():
     ap.add_argument('mode', nargs='?', default='demo', choices=('demo', 'live'))
     ap.add_argument('--tick-ms', type=float, default=TICK * 1000, help='keyboard LED tick period (default %(default).4f)')
     ap.add_argument('--log', help='write the rendered on/off sequence to this file')
+    ap.add_argument('--events', help='write one JSON line per detected onset, flash, dropped hit and audio setting to this file')
     ap.add_argument('--lookahead-ms', type=float, default=0, help='live: flash this long after a sound is detected, and delay the '
-                    'music to match (80 gives room for the dark gap ahead of each beat; 0 = no delay, flashes trail the sound)')
+                    'music to match (80 gives room for the dark gap ahead of each beat; 140 also lets a stronger hit up to 90 ms '
+                    'later take the flash; 0 = no delay, flashes trail the sound)')
     ap.add_argument('--output-latency-ms', type=float, default=20, help='live: time from a sound reaching this program to it '
                     'leaving the speakers, without added delay (default %(default)s, measured on the laptop speakers at the 512-sample '
                     'buffer this program asks PipeWire for; raise it if the light is early, lower it if the light is late)')
     ap.add_argument('--target', help='live: PipeWire sink to follow instead of the default output (not with --lookahead-ms)')
     ap.add_argument('--stdin', action='store_true', help='live: read raw mono s16 16 kHz audio from stdin instead of running pw-record')
-    ap.add_argument('--no-glow', action='store_true', help='live: stay dark during loud passages without beats')
-    ap.add_argument('--dark-when-silent', action='store_true', help='live: keep the backlight off during silence instead of steady on')
+    ap.add_argument('--backlight', choices=('off', 'on'), default='off', help='resting state of the backlight. off (default): dark '
+                    'between sounds, a beat flashes it on. on: lit between sounds and in silence, a beat blinks it off')
+    ap.add_argument('--no-glow', action='store_true', help='live: no half-level glow during loud passages without beats')
+    ap.add_argument('--dark-when-silent', action='store_true', help='live, with --backlight off: keep the backlight off during silence instead of steady on')
     ap.add_argument('--seconds', type=float, default=0, help='live: stop after this many seconds')
+    ap.add_argument('--while-pid', type=int, default=0, help='live: stop when this process is gone (the panel indicator passes its own)')
     ap.add_argument('-v', '--verbose', action='store_true', help='live: print level and hit counts once a second')
     args = ap.parse_args()
-    tick = args.tick_ms / 1000
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))  # a stop at any point, start-up included, runs the cleanup below
+    tick = args.tick_ms / 1000; lit = args.backlight == 'on'
+    ev = EventLog(args.events)
+    start = dict(t=round(time.monotonic(), 6), mode=args.mode, argv=sys.argv[1:], tick_ms=tick * 1000, latch_ms=LATCH * 1000,
+                 backlight=args.backlight)
     if args.mode == 'demo':
-        run(demo_source(tick), tick, args.log)
+        ev.add('start', **start)
+        try: run(demo_source(tick, lit), tick, args.log, False, ev, None, lit)
+        finally: ev.close()
         return
-    look = args.lookahead_ms / 1000; target = args.target; delay = None; ref = None; guess = 0.0
+    kb = Keyboard()                                        # before the audio is rerouted: without the keyboard nothing else is worth starting
+    look = args.lookahead_ms / 1000; target = args.target; delay = None; ref = None; guess = 0.0; setting = None
     if look:
         extra = look - args.output_latency_ms / 1000
         if extra > 0.001 and not args.stdin and not args.target:
-            delay = start_delay(extra + LOOPBACK_BIAS); target = DELAY_SINK; ref = delay[2]; guess = extra
+            setting = loopback_setting(extra)
+            delay = start_delay(setting); target = DELAY_SINK; ref = delay[2]; guess = extra
         else:
             look = max(look, args.output_latency_ms / 1000)        # the output is slow enough already: only the light waits
+    sink = None if args.stdin else ref or target or default_sink()   # the real output, whose buffer size is watched
+    ev.add('start', lookahead_ms=look * 1000, output_latency_ms=args.output_latency_ms, sink=sink,
+           loopback_setting_ms=None if setting is None else round(setting * 1000, 1), capture_latency='20ms', rate=RATE, block=BLOCK,
+           spacing_ms=SPACING * 1000, merge_ms=MERGE * 1000, stronger=STRONGER, calibrated_quantum=CAL_QUANTUM, **start)
     try:
-        source, close = live_source(args, tick, target, look, ref, guess)   # capture starts before realtime priority is taken
-        try: run(source, tick, args.log, args.verbose)
+        source, close = live_source(args, tick, target, look, ref, guess, ev, sink)   # capture starts before realtime priority is taken
+        try: run(source, tick, args.log, args.verbose, ev, kb, lit)
         finally: close()
     finally:
         if delay: stop_delay(delay)
+        ev.close()
 
 
 if __name__ == '__main__':

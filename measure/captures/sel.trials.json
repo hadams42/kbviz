@@ -1,0 +1,257 @@
+[
+{
+"t": 0.5,
+"name": "kick",
+"trial": "warm-up"
+},
+{
+"t": 0.75,
+"name": "hat",
+"trial": "warm-up"
+},
+{
+"t": 1.0,
+"name": "snare",
+"trial": "warm-up"
+},
+{
+"t": 1.25,
+"name": "hat",
+"trial": "warm-up"
+},
+{
+"t": 1.5,
+"name": "kick",
+"trial": "warm-up"
+},
+{
+"t": 1.75,
+"name": "hat",
+"trial": "warm-up"
+},
+{
+"t": 2.0,
+"name": "snare",
+"trial": "warm-up"
+},
+{
+"t": 2.25,
+"name": "hat",
+"trial": "warm-up"
+},
+{
+"t": 3.0,
+"name": "hat",
+"trial": "hat, snare +0 ms"
+},
+{
+"t": 3.0,
+"name": "snare",
+"trial": "hat, snare +0 ms"
+},
+{
+"t": 4.0,
+"name": "hat",
+"trial": "hat, snare +10 ms"
+},
+{
+"t": 4.01,
+"name": "snare",
+"trial": "hat, snare +10 ms"
+},
+{
+"t": 5.0,
+"name": "hat",
+"trial": "hat, snare +20 ms"
+},
+{
+"t": 5.02,
+"name": "snare",
+"trial": "hat, snare +20 ms"
+},
+{
+"t": 6.0,
+"name": "hat",
+"trial": "hat, snare +40 ms"
+},
+{
+"t": 6.04,
+"name": "snare",
+"trial": "hat, snare +40 ms"
+},
+{
+"t": 7.0,
+"name": "hat",
+"trial": "hat, snare +60 ms"
+},
+{
+"t": 7.06,
+"name": "snare",
+"trial": "hat, snare +60 ms"
+},
+{
+"t": 8.0,
+"name": "hat",
+"trial": "hat, snare +80 ms"
+},
+{
+"t": 8.08,
+"name": "snare",
+"trial": "hat, snare +80 ms"
+},
+{
+"t": 9.0,
+"name": "hat",
+"trial": "hat, snare +100 ms"
+},
+{
+"t": 9.1,
+"name": "snare",
+"trial": "hat, snare +100 ms"
+},
+{
+"t": 10.0,
+"name": "hat",
+"trial": "hat, kick +0 ms"
+},
+{
+"t": 10.0,
+"name": "kick",
+"trial": "hat, kick +0 ms"
+},
+{
+"t": 11.0,
+"name": "hat",
+"trial": "hat, kick +10 ms"
+},
+{
+"t": 11.01,
+"name": "kick",
+"trial": "hat, kick +10 ms"
+},
+{
+"t": 12.0,
+"name": "hat",
+"trial": "hat, kick +20 ms"
+},
+{
+"t": 12.02,
+"name": "kick",
+"trial": "hat, kick +20 ms"
+},
+{
+"t": 13.0,
+"name": "snare",
+"trial": "snare, hat +20 ms"
+},
+{
+"t": 13.02,
+"name": "hat",
+"trial": "snare, hat +20 ms"
+},
+{
+"t": 14.0,
+"name": "snare",
+"trial": "snare, hat +40 ms"
+},
+{
+"t": 14.04,
+"name": "hat",
+"trial": "snare, hat +40 ms"
+},
+{
+"t": 15.0,
+"name": "snare",
+"trial": "snare, hat +60 ms"
+},
+{
+"t": 15.06,
+"name": "hat",
+"trial": "snare, hat +60 ms"
+},
+{
+"t": 16.0,
+"name": "snare",
+"trial": "snare, hat +80 ms"
+},
+{
+"t": 16.08,
+"name": "hat",
+"trial": "snare, hat +80 ms"
+},
+{
+"t": 16.82,
+"name": "kick",
+"trial": "kick 180 ms before; hat, snare +40 ms"
+},
+{
+"t": 17.0,
+"name": "hat",
+"trial": "kick 180 ms before; hat, snare +40 ms"
+},
+{
+"t": 17.04,
+"name": "snare",
+"trial": "kick 180 ms before; hat, snare +40 ms"
+},
+{
+"t": 17.82,
+"name": "kick",
+"trial": "kick 180 ms before; hat, snare +80 ms"
+},
+{
+"t": 18.0,
+"name": "hat",
+"trial": "kick 180 ms before; hat, snare +80 ms"
+},
+{
+"t": 18.08,
+"name": "snare",
+"trial": "kick 180 ms before; hat, snare +80 ms"
+},
+{
+"t": 19.0,
+"name": "chord starts",
+"trial": "chord"
+},
+{
+"t": 21.0,
+"name": "hat",
+"trial": "over the chord at 21 s: hat, snare +40 ms"
+},
+{
+"t": 21.04,
+"name": "snare",
+"trial": "over the chord at 21 s: hat, snare +40 ms"
+},
+{
+"t": 22.0,
+"name": "hat",
+"trial": "over the chord at 22 s: hat, snare +60 ms"
+},
+{
+"t": 22.06,
+"name": "snare",
+"trial": "over the chord at 22 s: hat, snare +60 ms"
+},
+{
+"t": 23.0,
+"name": "hat",
+"trial": "over the chord at 23 s: hat, snare +80 ms"
+},
+{
+"t": 23.08,
+"name": "snare",
+"trial": "over the chord at 23 s: hat, snare +80 ms"
+},
+{
+"t": 24.0,
+"name": "hat",
+"trial": "over the chord at 24 s: hat, snare +80 ms"
+},
+{
+"t": 24.08,
+"name": "snare",
+"trial": "over the chord at 24 s: hat, snare +80 ms"
+}
+]

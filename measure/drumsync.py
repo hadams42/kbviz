@@ -3,7 +3,8 @@ import os, re, sys, time
 S = sys.argv[1]; bitsfile = sys.argv[2]; errfile = sys.argv[3]; out_lat = 0.020
 sys.path.insert(0, S); import avprobe
 cwd = os.getcwd(); os.chdir(S); import synth; os.chdir(cwd)
-out, t_play = avprobe.run(['--target', 'kbviz_delayed'], S + '/../test/kbviz-test-track.wav')
+vol = ['--volume', sys.argv[4]] if len(sys.argv) > 4 else []       # optional playback volume, 1.0 = full
+out, t_play = avprobe.run(['--target', 'kbviz_delayed'], S + '/../test/kbviz-test-track.wav', play_args=vol)
 x, tfun = out['mon'][0], out['mon'][1]
 peak = max(abs(v) for v in x); i0 = next(i for i, v in enumerate(x) if abs(v) > 0.03 * peak)
 ev = sorted(synth.expected); a0 = tfun(i0) - ev[0][0]            # arrival time of file time 0 at the visualizer's capture point

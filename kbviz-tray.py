@@ -1,0 +1,292 @@
+#!/usr/bin/python3
+"""Panel indicator for kbviz: switches the keyboard's visual response to music on and off.
+
+    kbviz-tray.py                      start the indicator
+    kbviz-tray.py --on | --off | --toggle | --status | --quit
+                                       tell the running indicator (a second start never opens a second one)
+    kbviz-tray.py --install            add it to the application menu
+
+On means kbviz.py (beside this file) is running in live mode; off means it is not, so the music delay is gone too.
+The engine needs root for the keyboard's raw HID node and is started with `sudo -n`, so sudo must not ask for a
+password. Settings are kept in ~/.config/kbviz/settings.json.
+"""
+import json, os, re, signal, sys, time, types
+import gi
+gi.require_version('Gtk', '3.0'); gi.require_version('AyatanaAppIndicator3', '0.1')
+from gi.repository import AyatanaAppIndicator3 as AppIndicator, Gio, GLib, Gtk
+try:
+    gi.require_version('GLibUnix', '2.0'); from gi.repository import GLibUnix
+    unix_signal_add = GLibUnix.signal_add
+except (ValueError, ImportError, AttributeError):
+    unix_signal_add = GLib.unix_signal_add
+
+APP_ID = 'local.kbviz.Tray'
+HERE = os.path.dirname(os.path.realpath(__file__))
+ENGINE = os.path.join(HERE, 'kbviz.py')
+CONFIG = os.path.join(GLib.get_user_config_dir(), 'kbviz', 'settings.json')
+AUTOSTART = os.path.join(GLib.get_user_config_dir(), 'autostart', 'kbviz-tray.desktop')
+LAUNCHER = os.path.join(GLib.get_user_data_dir(), 'applications', 'kbviz-tray.desktop')
+SYNC = (('best', 140, 'Music delayed 120 ms (best match)'),        # key, --lookahead-ms, menu label
+        ('short', 80, 'Music delayed 60 ms'),
+        ('none', 0, 'No delay (light trails the sound)'))
+REST = (('off', 'Backlight normally off: beats flash it on'),      # key (--backlight), menu label
+        ('on', 'Backlight normally on: beats blink it off'))
+DEFAULTS = {'enabled': True, 'backlight': 'off', 'sync': 'best', 'lit_when_silent': True}
+ICON_ON, ICON_OFF = 'keyboard-brightness-symbolic', 'input-keyboard-symbolic'
+STATUS_LINE = re.compile(r'^\s*[\d.]+s\s+peak level')              # the engine's once-a-second -v line
+RETRIES = 3                  # restarts after the engine ends on its own, e.g. audio not up yet at login
+OPTIONS = (('on', 'Turn the visual response on'), ('off', 'Turn it off'), ('toggle', 'Switch it over'),
+           ('status', 'Print the current state'), ('quit', 'Stop the engine and close the indicator'),
+           ('install', 'Add the indicator to the application menu'))
+
+
+def desktop_entry():
+    path = os.path.realpath(__file__)
+    for c in '\\"`$': path = path.replace(c, '\\' + c)
+    return ('[Desktop Entry]\nType=Application\nName=Keyboard Light\n'
+            'Comment=Flash the keyboard backlight in time with the music\n'
+            f'Exec=/usr/bin/python3 -I "{path}"\nIcon=input-keyboard\nTerminal=false\n'
+            'Categories=AudioVideo;Audio;\nStartupNotify=false\n')
+
+
+def write_file(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + '.tmp', 'w') as f: f.write(text)
+    os.replace(path + '.tmp', path)
+
+
+def reason(tail):
+    """Why the engine stopped, from the last thing it wrote."""
+    last = tail[-1] if tail else 'the engine stopped'
+    if 'keyboard not found' in last or 'No such device' in last: return 'keyboard not connected'
+    if 'password' in last: return 'sudo asked for a password'
+    return last[:90]
+
+
+class Tray(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        for name, text in OPTIONS:
+            self.add_main_option(name, 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE, text, None)
+        self.cfg = dict(DEFAULTS)
+        try:
+            saved = json.load(open(CONFIG))
+            self.cfg.update({k: saved[k] for k in DEFAULTS if type(saved.get(k)) is type(DEFAULTS[k])})
+        except (OSError, ValueError, AttributeError): pass
+        if self.cfg['sync'] not in [k for k, _, _ in SYNC]: self.cfg['sync'] = DEFAULTS['sync']
+        if self.cfg['backlight'] not in [k for k, _ in REST]: self.cfg['backlight'] = DEFAULTS['backlight']
+        self.ind = None          # the panel icon, built on the first start
+        self.run_ = None         # the running engine: its process, command line and what it last reported
+        self.error = None        # why the engine is not running although the switch was on
+        self.tries = 0; self.retry_id = 0
+        self.quitting = False; self.syncing = False; self.icon = None
+
+    # ---- command line ----
+
+    def do_handle_local_options(self, options):
+        if options.contains('install'):
+            write_file(LAUNCHER, desktop_entry()); print('wrote', LAUNCHER); return 0
+        self.register(None)
+        if not self.get_is_remote() and any(options.contains(k) for k in ('off', 'status', 'quit')):
+            print('not running'); return 0
+        return -1
+
+    def do_command_line(self, cl):
+        o = cl.get_options_dict(); first = self.ind is None
+        want = True if o.contains('on') or (first and o.contains('toggle')) else False if o.contains('off') else \
+            not self.state()[0] if o.contains('toggle') else None
+        if first:                                                      # this start: follow the saved switch unless told otherwise
+            if want is not None: self.cfg['enabled'] = want; self.save()
+            self.build()
+        elif o.contains('quit'):
+            self.quit_app(); return 0
+        elif want is not None: self.set_enabled(want)
+        if o.contains('status'): cl.print_literal(self.state()[1] + '\n')
+        return 0
+
+    # ---- panel icon and menu ----
+
+    def build(self):
+        self.hold()
+        menu = Gtk.Menu()
+        def add(item, handler=None, signal_name='toggled'):
+            if handler: item.connect(signal_name, handler)
+            menu.append(item); return item
+        self.item_on = add(Gtk.CheckMenuItem(label='Visual response'), lambda i: self.syncing or self.set_enabled(i.get_active()))
+        self.item_status = add(Gtk.MenuItem(label='')); self.item_status.set_sensitive(False)
+        def radios(setting, choices):
+            items = {}; group = []
+            for key, label in choices:
+                it = add(Gtk.RadioMenuItem.new_with_label(group, label),
+                         lambda i, k=key: i.get_active() and not self.syncing and self.set(setting, k))
+                group = it.get_group(); items[key] = it
+            return items
+        add(Gtk.SeparatorMenuItem())
+        self.item_rest = radios('backlight', REST)
+        self.item_lit = add(Gtk.CheckMenuItem(label='Stay lit when nothing is playing'),
+                            lambda i: self.syncing or self.set('lit_when_silent', i.get_active()))
+        add(Gtk.SeparatorMenuItem())
+        self.item_sync = radios('sync', [(key, label) for key, _, label in SYNC])
+        add(Gtk.SeparatorMenuItem())
+        self.item_auto = add(Gtk.CheckMenuItem(label='Start at login'), self.on_autostart)
+        add(Gtk.SeparatorMenuItem())
+        add(Gtk.MenuItem(label='Quit'), lambda i: self.quit_app(), 'activate')
+        menu.show_all()
+        self.ind = AppIndicator.Indicator.new('kbviz-tray', ICON_OFF, AppIndicator.IndicatorCategory.HARDWARE)
+        self.ind.set_title('Keyboard light'); self.ind.set_menu(menu)
+        self.ind.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            unix_signal_add(GLib.PRIORITY_HIGH, sig, self.on_signal)
+        self.apply()
+
+    def state(self):
+        """(switch shown as on, status text)"""
+        on = self.cfg['enabled'] and not self.error
+        r = self.run_
+        if self.error: return on, 'Stopped: ' + self.error
+        if not on: return on, 'Stopping…' if r else 'Off'
+        return on, (r and not r.stopping and r.status) or 'Starting…'
+
+    def show(self):
+        on, text = self.state()
+        self.syncing = True
+        self.item_on.set_active(on)
+        if self.item_status.get_label() != text: self.item_status.set_label(text)
+        self.item_sync[self.cfg['sync']].set_active(True)
+        self.item_rest[self.cfg['backlight']].set_active(True)
+        self.item_lit.set_active(self.cfg['lit_when_silent'])
+        self.item_lit.set_sensitive(self.cfg['backlight'] == 'off')        # resting on, it is lit in silence anyway
+        self.item_auto.set_active(os.path.exists(AUTOSTART))
+        self.syncing = False
+        icon = ICON_ON if on else ICON_OFF
+        if icon != self.icon:
+            self.icon = icon; self.ind.set_icon_full(icon, 'Keyboard light ' + ('on' if on else 'off'))
+
+    # ---- settings ----
+
+    def save(self):
+        try: write_file(CONFIG, json.dumps(self.cfg, indent=1) + '\n')
+        except OSError as e: print('could not save settings:', e, file=sys.stderr)
+
+    def set_enabled(self, on):
+        self.cfg['enabled'] = bool(on); self.fresh(); self.save(); self.apply()
+
+    def set(self, key, value):
+        self.cfg[key] = value; self.fresh(); self.save(); self.apply()
+
+    def fresh(self):
+        """A choice by the user clears an earlier failure and its pending retry."""
+        self.error = None; self.tries = 0
+        if self.retry_id: GLib.source_remove(self.retry_id); self.retry_id = 0
+
+    def on_autostart(self, item):
+        if self.syncing: return
+        try:
+            if item.get_active(): write_file(AUTOSTART, desktop_entry())
+            elif os.path.exists(AUTOSTART): os.remove(AUTOSTART)
+        except OSError as e: print('could not change the login entry:', e, file=sys.stderr)
+        self.show()
+
+    # ---- the engine ----
+
+    def argv(self):
+        look = next(ms for key, ms, _ in SYNC if key == self.cfg['sync'])
+        a = ['sudo', '-n', '/usr/bin/python3', '-I', '-B', ENGINE, 'live', '-v', '--while-pid', str(os.getpid())]
+        if look: a += ['--lookahead-ms', str(look)]
+        if self.cfg['backlight'] == 'on': a += ['--backlight', 'on']
+        elif not self.cfg['lit_when_silent']: a.append('--dark-when-silent')
+        return a
+
+    def apply(self):
+        """Bring the engine in line with the settings. A changed setting stops it; finish() then starts it again."""
+        want = self.cfg['enabled'] and not self.error and not self.quitting
+        r = self.run_
+        if r:
+            if not want or r.argv != self.argv(): self.stop()
+        elif want and not self.retry_id: self.start()
+        self.show()
+
+    def start(self):
+        r = types.SimpleNamespace(argv=self.argv(), t0=time.monotonic(), status=None, tail=[], buf=b'', stopping=False,
+                                  exited=False, eof=False, done=False, timer=0)
+        try: r.proc = Gio.Subprocess.new(r.argv, Gio.SubprocessFlags.STDERR_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE)
+        except GLib.Error as e:
+            self.error = e.message; return
+        self.run_ = r
+        r.proc.get_stderr_pipe().read_bytes_async(4096, GLib.PRIORITY_DEFAULT, None, self.on_data, r)
+        r.proc.wait_async(None, self.on_exit, r)
+
+    def stop(self):
+        r = self.run_
+        if r.stopping or r.exited: return
+        r.stopping = True; r.proc.send_signal(signal.SIGTERM)          # sudo passes it on; the engine restores the LEDs and the audio output
+        r.timer = GLib.timeout_add_seconds(5, self.on_slow_stop, r)
+
+    def on_slow_stop(self, r):
+        r.timer = 0
+        if not r.exited: r.proc.send_signal(signal.SIGTERM)
+        return False
+
+    def on_data(self, pipe, result, r):
+        try: data = pipe.read_bytes_finish(result).get_data()
+        except GLib.Error: data = None
+        if not data:                                                   # end of the engine's output: stop reading
+            r.eof = True
+            if r.exited: self.finish(r)
+            return
+        *lines, r.buf = (r.buf + data).split(b'\n')
+        for raw in lines: self.on_line(r, raw.decode('utf-8', 'replace').rstrip())
+        pipe.read_bytes_async(4096, GLib.PRIORITY_DEFAULT, None, self.on_data, r)
+
+    def on_line(self, r, line):
+        if STATUS_LINE.match(line):
+            d = re.search(r'music delay ([\d.]+) ms', line); q = re.search(r'buffer (\d+)', line)
+            text = f'On, music delayed {float(d.group(1)):.0f} ms' if d else 'On, no music delay'
+            if q and q.group(1) != '512': text += f' (audio buffer {q.group(1)}, timing was calibrated at 512)'
+            if text != r.status:
+                r.status = text
+                if r is self.run_: self.show()
+        elif line:
+            r.tail.append(line); del r.tail[:-5]
+
+    def on_exit(self, proc, result, r):
+        try: proc.wait_finish(result)
+        except GLib.Error: pass
+        r.exited = True
+        if r.eof: self.finish(r)
+        else: GLib.timeout_add(1000, self.finish, r)                   # its last lines may still be on the way
+
+    def finish(self, r):
+        if r.done: return False
+        r.done = True
+        if r.timer: GLib.source_remove(r.timer); r.timer = 0
+        if r is self.run_: self.run_ = None
+        if self.quitting:
+            self.quit(); return False
+        if not r.stopping:                                             # the engine ended on its own
+            if time.monotonic() - r.t0 > 60: self.tries = 0
+            if self.tries < RETRIES:
+                self.tries += 1; self.retry_id = GLib.timeout_add_seconds(3, self.on_retry)
+            else:
+                self.error = reason(r.tail); print('engine stopped:', '; '.join(r.tail), file=sys.stderr)
+        self.apply(); return False
+
+    def on_retry(self):
+        self.retry_id = 0; self.apply(); return False
+
+    # ---- leaving ----
+
+    def on_signal(self):
+        self.quit_app(); return True
+
+    def quit_app(self):
+        if self.quitting: return
+        self.quitting = True
+        if self.retry_id: GLib.source_remove(self.retry_id); self.retry_id = 0
+        if self.run_:
+            self.stop(); GLib.timeout_add_seconds(8, self.quit)       # do not wait for ever on an engine that will not stop
+        else: self.quit()
+
+
+if __name__ == '__main__':
+    sys.exit(Tray().run(sys.argv))
