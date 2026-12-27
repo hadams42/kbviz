@@ -1,0 +1,10 @@
+__pycache__/
+
+# Capture data that stays on disk only: camera row data and audio recordings.
+# The .pkl files hold microphone and system-audio recordings from the test runs.
+measure/captures/*.wide
+measure/captures/*.sel
+measure/captures/*.raw
+measure/captures/*.pkl
+measure/captures/*.wav
+measure/captures/*.fflog

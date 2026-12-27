@@ -1,0 +1,40 @@
+sndfile: opened file "/tmp/claude-1000/s/494428900320/scratchpad/clicks.wav" format "Default Endian WAV (Microsoft) Signed 16 bit PCM" channels:2 rate:48000
+sndfile: using default channel map: FL,FR
+PCM: fmt:s16 rate:48000 channels:2 width:2
+rate:48000 latency:960 (0.020s)
+connecting playback stream; target=(null)
+stream state changed unconnected -> connecting
+stream param change: Spa:Enum:ParamId:PeerCapability
+stream param change: Spa:Enum:ParamId:Latency
+stream param change: Spa:Enum:ParamId:Tag
+stream properties:
+	application.name = "pw-play"
+	node.name = "pw-play"
+	media.format = "WAV (Microsoft)"
+	node.rate = "1/48000"
+	node.latency = "960/48000"
+	media.type = "Audio"
+	media.category = "Playback"
+	media.role = "Music"
+	media.filename = "/tmp/claude-1000/s/494428900320/scratchpad/clicks.wav"
+	media.name = "/tmp/claude-1000/s/494428900320/scratchpad/clicks.wav"
+	stream.is-live = "true"
+	node.want-driver = "true"
+	node.autoconnect = "true"
+	node.loop.class = "main"
+	node.async = "true"
+	media.class = "Stream/Output/Audio"
+remote 0 is named "pipewire-0"
+stream state changed connecting -> paused
+stream param change: Spa:Enum:ParamId:Props
+stream param change: Spa:Enum:ParamId:PeerCapability
+stream param change: Spa:Enum:ParamId:Latency
+stream param change: Spa:Enum:ParamId:Tag
+stream param change: Spa:Enum:ParamId:Format
+stream state changed paused -> streaming
+stream set volume to 0.000 - success
+stream node 124
+stream time: now:4585447376375981 rate:1/48000 ticks:0 delay:1048 queued:0 buffered:0 buffers:0 avail:2 size:512
+stream time: now:4585448378936246 rate:1/48000 ticks:48128 delay:1048 queued:0 buffered:0 buffers:1 avail:1 size:512
+stream time: now:4585449370886368 rate:1/48000 ticks:95744 delay:1048 queued:0 buffered:0 buffers:1 avail:1 size:512
+stream time: now:4585450373598460 rate:1/48000 ticks:143872 delay:1048 queued:0 buffered:0 buffers:1 avail:1 size:512

@@ -1,0 +1,23 @@
+    1.0s  peak level -120.0 dB  hits/s  0  audio blocks/s  56  idle
+    2.0s  peak level -120.0 dB  hits/s  0  audio blocks/s  96  idle
+    3.0s  peak level -120.0 dB  hits/s  0  audio blocks/s  98  idle
+    4.0s  peak level -120.0 dB  hits/s  0  audio blocks/s  97  idle
+    5.0s  peak level   -4.8 dB  hits/s  2  audio blocks/s  97  active
+    6.0s  peak level   -4.9 dB  hits/s  3  audio blocks/s  96  active
+    7.0s  peak level   -5.1 dB  hits/s  4  audio blocks/s  98  active
+    8.0s  peak level   -4.9 dB  hits/s  3  audio blocks/s  97  active
+    9.0s  peak level   -4.8 dB  hits/s  3  audio blocks/s  97  active
+   10.0s  peak level   -4.6 dB  hits/s  3  audio blocks/s  97  active
+   11.0s  peak level   -4.6 dB  hits/s  3  audio blocks/s  96  active
+   12.0s  peak level   -4.5 dB  hits/s  4  audio blocks/s  98  active
+   13.0s  peak level  -15.4 dB  hits/s  4  audio blocks/s  97  active
+   14.0s  peak level  -13.7 dB  hits/s  0  audio blocks/s  97  glow
+   15.0s  peak level  -13.7 dB  hits/s  0  audio blocks/s  96  glow
+   16.0s  peak level  -13.7 dB  hits/s  0  audio blocks/s  98  glow
+   17.0s  peak level   -3.9 dB  hits/s  1  audio blocks/s  97  glow
+   18.0s  peak level   -4.5 dB  hits/s  2  audio blocks/s  97  active
+   19.0s  peak level   -4.2 dB  hits/s  1  audio blocks/s  96  active
+   20.0s  peak level -120.0 dB  hits/s  0  audio blocks/s  97  active
+   21.0s  peak level -120.0 dB  hits/s  0  audio blocks/s  98  active
+   22.0s  peak level -120.0 dB  hits/s  0  audio blocks/s  97  idle
+503 LED writes, 0 started more than 0.4 ms late (worst 0.01 ms)

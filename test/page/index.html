@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Keyboard light test track</title>
+<meta name="claude:search" content="A 20 second synthetic drum test track with a player, a download button and a timeline of its kicks, snares, hi-hats and one held chord. Play it to check that a music-reactive keyboard backlight flashes in time with the sound. A table says what the light should do in each section, with the timing measured on a reference run. Audio and light sync test, latency check, visualizer calibration track.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@600&display=swap">
+<style>
+:root {
+  /* layout: one 760px column, a test-signal sheet: player, timeline strip, then the expected-behaviour table */
+  --bg: #eef1f4;
+  --surface: #ffffff;
+  --ink: #17212b;
+  --muted: #586675;
+  --line: #d3dae1;
+  --accent: #0b6a88;
+  --kick: #b85c12;
+  --chord: #7c8fa3;
+  --font-display: "IBM Plex Sans Condensed", "Arial Narrow", sans-serif;
+  --font-body: "IBM Plex Sans", "Segoe UI", Helvetica, Arial, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f151b; --surface: #18212a; --ink: #e4ebf1; --muted: #93a2b1; --line: #2b3743;
+    --accent: #5bbad8; --kick: #e89a45; --chord: #5d7186; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f151b; --surface: #18212a; --ink: #e4ebf1; --muted: #93a2b1; --line: #2b3743;
+  --accent: #5bbad8; --kick: #e89a45; --chord: #5d7186; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 400 16px/1.55 var(--font-body); }
+main { max-width: 760px; margin: 0 auto; padding: 32px 20px 56px; display: flex; flex-direction: column; gap: 28px; }
+h1 { font: 600 2rem/1.15 var(--font-display); margin: 0; letter-spacing: 0.01em; text-wrap: balance; }
+h2 { font: 600 1.15rem/1.25 var(--font-display); margin: 0; letter-spacing: 0.02em; text-wrap: balance; }
+p { margin: 0; max-width: 65ch; }
+.lede { color: var(--muted); }
+header, section { display: flex; flex-direction: column; gap: 12px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 18px; display: flex; flex-direction: column; gap: 14px; }
+.controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+button { font: 500 0.95rem/1 var(--font-body); padding: 11px 16px; border-radius: 4px; border: 1px solid var(--accent); cursor: pointer; }
+button.primary { background: var(--accent); color: var(--surface); }
+button.secondary { background: transparent; color: var(--accent); }
+button:focus-visible, audio:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+button[hidden] { display: none; }
+audio { width: 100%; }
+#status { font: 400 0.85rem/1.4 var(--font-mono); color: var(--muted); min-height: 1.4em; }
+.strip { overflow-x: auto; }
+.strip svg { display: block; width: 100%; min-width: 620px; height: auto; }
+.strip text { font: 400 12px var(--font-mono); fill: var(--muted); }
+.strip .lane { fill: var(--ink); font-family: var(--font-body); }
+.strip .grid { stroke: var(--line); stroke-width: 1; }
+.strip .kick { fill: var(--kick); }
+.strip .snare { fill: var(--accent); }
+.strip .hat { fill: var(--ink); }
+.strip .chord { fill: var(--chord); }
+.strip .state { fill: none; stroke: var(--line); stroke-width: 1; }
+.strip .state.on { fill: var(--line); }
+#playhead { stroke: var(--ink); stroke-width: 1.5; }
+.tablewrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; min-width: 520px; font-size: 0.95rem; }
+th, td { text-align: left; vertical-align: top; padding: 9px 12px 9px 0; border-bottom: 1px solid var(--line); }
+th { font: 500 0.78rem/1.3 var(--font-body); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+td.t { font: 400 0.88rem/1.6 var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); }
+ol { margin: 0; padding-left: 1.3em; display: flex; flex-direction: column; gap: 6px; max-width: 65ch; }
+.figures { display: flex; flex-wrap: wrap; gap: 10px 28px; font: 400 0.9rem/1.5 var(--font-mono); font-variant-numeric: tabular-nums; }
+.figures b { font-weight: 500; color: var(--ink); }
+.figures span { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Keyboard light test track</h1>
+    <p class="lede">Twenty seconds of synthetic drums with a known event list. Play it while the keyboard visualizer is running to check that each flash lands on its sound.</p>
+  </header>
+
+  <section class="card" aria-label="Player">
+    <div class="controls">
+      <button class="primary" id="play" type="button">Play from the start</button>
+      <button class="secondary" id="download" type="button" hidden>Download MP3</button>
+    </div>
+    <audio id="track" controls preload="auto" src="kbviz-test-track.mp3"></audio>
+    <div id="status" role="status" aria-live="polite">20.0 s, stereo, 48 kHz. First sound at 2.0 s.</div>
+  </section>
+
+  <section>
+    <h2>How to run the test</h2>
+    <ol>
+      <li>Start the visualizer with the music delay on, and point the webcam at the keyboard.</li>
+      <li>Stop any other audio for at least two seconds. The listener starts recording at the first sound after silence.</li>
+      <li>Play the track once, all the way through.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>What is in the track</h2>
+    <div class="card strip"><svg id="timeline" viewBox="0 0 1000 200" role="img" aria-label="Timeline of the track: kicks, snares and hi-hats from 2 to 10 seconds, a chord from 10 to 16 seconds with four kicks from 14 seconds, and the visualizer state above."></svg></div>
+  </section>
+
+  <section>
+    <h2>What the backlight should do</h2>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th scope="col">Time</th><th scope="col">Sound</th><th scope="col">Backlight</th></tr></thead>
+        <tbody>
+          <tr><td class="t">0.0 – 2.0 s</td><td>Silence</td><td>Steady on, like a plain backlight.</td></tr>
+          <tr><td class="t">2.0 – 10.0 s</td><td>Kick every second (2.0, 3.0 … 9.0 s)</td><td>Long full flash, about 60 ms, then a fade.</td></tr>
+          <tr><td class="t"></td><td>Snare half a second after each kick</td><td>Short flash, about 20 ms, with a brief tail.</td></tr>
+          <tr><td class="t"></td><td>Hi-hat between them (2.25, 2.75 … 9.75 s)</td><td>A single 10 ms spark, no tail.</td></tr>
+          <tr><td class="t">10.0 – 14.0 s</td><td>Held chord, no drums</td><td>One flash as the chord starts, dark for about a second, then a steady half-brightness glow from about 11.3 s.</td></tr>
+          <tr><td class="t">14.0 – 15.5 s</td><td>Four kicks over the chord</td><td>Each kick: 31 ms of dark, then a flash. The glow drops out at 15.0 s.</td></tr>
+          <tr><td class="t">16.0 – 20.0 s</td><td>Silence</td><td>Dark, then steady on again at 19.0 s.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Reference run</h2>
+    <p>Measured with this track on laptop speakers, with the music delayed by 60 ms. Positive means the light came on after the sound.</p>
+    <div class="figures">
+      <div><b>Kicks</b> <span>12 of 12, −3 to +6 ms</span></div>
+      <div><b>Snares</b> <span>8 of 8, −3 to +7 ms</span></div>
+      <div><b>Hi-hats</b> <span>15 of 16, −3 to +7 ms</span></div>
+    </div>
+  </section>
+</main>
+
+<script>
+(function () {
+  var NS = 'http://www.w3.org/2000/svg';
+  var svg = document.getElementById('timeline');
+  var X0 = 80, PX = 45;                       // 45 px per second, 0..20 s
+  function x(t) { return X0 + t * PX; }
+  function el(name, attrs, text) {
+    var e = document.createElementNS(NS, name);
+    for (var k in attrs) e.setAttribute(k, attrs[k]);
+    if (text !== undefined) e.textContent = text;
+    svg.appendChild(e);
+    return e;
+  }
+  var t, i;
+  for (t = 0; t <= 20; t += 2) {
+    el('line', { x1: x(t), y1: 34, x2: x(t), y2: 170, 'class': 'grid' });
+    el('text', { x: x(t), y: 188, 'text-anchor': 'middle' }, t + ' s');
+  }
+  // visualizer state, from the reference run
+  var states = [[0, 1.99, 'steady on', true], [1.99, 11.25, 'flashes', false], [11.25, 14.99, 'glow', true], [14.99, 19, 'flashes', false], [19, 20, 'on', true]];
+  el('text', { x: 0, y: 23, 'class': 'lane' }, 'Light');
+  states.forEach(function (s) {
+    el('rect', { x: x(s[0]), y: 10, width: (s[1] - s[0]) * PX, height: 18, 'class': 'state' + (s[3] ? ' on' : '') });
+    if ((s[1] - s[0]) * PX > 40) el('text', { x: x((s[0] + s[1]) / 2), y: 23, 'text-anchor': 'middle' }, s[2]);
+  });
+  var lanes = [['Kick', 62, 'kick', 26, 5], ['Snare', 96, 'snare', 18, 4], ['Hi-hat', 126, 'hat', 10, 2]];
+  var events = { kick: [], snare: [], hat: [] };
+  for (i = 0; i < 16; i++) {
+    (i % 2 === 0 ? events.kick : events.snare).push(2 + i * 0.5);
+    events.hat.push(2.25 + i * 0.5);
+  }
+  for (i = 0; i < 4; i++) events.kick.push(14 + i * 0.5);
+  lanes.forEach(function (l) {
+    el('text', { x: 0, y: l[1] + 4, 'class': 'lane' }, l[0]);
+    events[l[2]].forEach(function (t) {
+      el('rect', { x: x(t), y: l[1] - l[3] / 2, width: l[4], height: l[3], 'class': l[2] });
+    });
+  });
+  el('text', { x: 0, y: 160, 'class': 'lane' }, 'Chord');
+  el('rect', { x: x(10), y: 150, width: 6 * PX, height: 12, 'class': 'chord' });
+  var head = el('line', { id: 'playhead', x1: x(0), y1: 6, x2: x(0), y2: 172 });
+
+  var audio = document.getElementById('track');
+  var status = document.getElementById('status');
+  var raf = 0;
+  function place() {
+    var p = x(Math.min(20, audio.currentTime || 0));
+    head.setAttribute('x1', p); head.setAttribute('x2', p);
+  }
+  function loop() { place(); if (!audio.paused && !audio.ended) raf = requestAnimationFrame(loop); }
+  audio.addEventListener('play', function () { cancelAnimationFrame(raf); loop(); });
+  ['pause', 'ended', 'seeked', 'timeupdate'].forEach(function (n) { audio.addEventListener(n, place); });
+  audio.addEventListener('error', function () { status.textContent = 'The track did not load. Reload the page and try again.'; });
+
+  document.getElementById('play').addEventListener('click', function () {
+    audio.currentTime = 0;
+    var p = audio.play();
+    if (p && p.catch) p.catch(function () { status.textContent = 'Playback was blocked here. Use the play control on the bar below.'; });
+  });
+
+  var button = document.getElementById('download');
+  var use = self.claude && self.claude.use;
+  if (use) {
+    Promise.resolve(use.call(self.claude, 'downloads')).then(function (downloads) {
+      if (!downloads) return;
+      button.hidden = false;
+      button.addEventListener('click', function () {
+        status.textContent = 'Preparing the file…';
+        fetch('kbviz-test-track.mp3').then(function (r) {
+          if (!r.ok) throw { code: 'fetch' };
+          return r.blob();
+        }).then(function (blob) {
+          return downloads.save({ filename: 'kbviz-test-track.mp3', data: blob });
+        }).then(function () {
+          status.textContent = 'Saved kbviz-test-track.mp3.';
+        }).catch(function (e) {
+          var code = e && e.code;
+          if (code === 'declined') status.textContent = 'Download cancelled.';
+          else if (code === 'rate_limited') status.textContent = 'A download prompt is already open. Answer it, then try again.';
+          else if (code === 'fetch') status.textContent = 'The track did not load. Reload the page and try again.';
+          else { status.textContent = 'Downloads are not available in this view.'; button.hidden = true; }
+        });
+      });
+    }).catch(function () {});
+  }
+})();
+</script>
+</body>
+</html>
