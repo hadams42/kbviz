@@ -31,10 +31,11 @@ SYNC = (('best', 140, 'Music delayed 120 ms (best match)'),        # key, --look
         ('none', 0, 'No delay (light trails the sound)'))
 REST = (('off', 'Backlight normally off: beats flash it on'),      # key (--backlight), menu label
         ('on', 'Backlight normally on: beats blink it off'))
-DEFAULTS = {'enabled': True, 'backlight': 'off', 'sync': 'best', 'lit_when_silent': True}
+DEFAULTS = {'enabled': True, 'smart': True, 'backlight': 'off', 'sync': 'best', 'lit_when_silent': True}
 ICON_ON, ICON_OFF = 'keyboard-brightness-symbolic', 'input-keyboard-symbolic'
 STATUS_LINE = re.compile(r'^\s*[\d.]+s\s+peak level')              # the engine's once-a-second -v line
 RETRIES = 3                  # restarts after the engine ends on its own, e.g. audio not up yet at login
+DELAY_SINK = 'kbviz_delayed' # the engine's delayed output, which is the default output while it runs with a delay
 OPTIONS = (('on', 'Turn the visual response on'), ('off', 'Turn it off'), ('toggle', 'Switch it over'),
            ('status', 'Print the current state'), ('quit', 'Stop the engine and close the indicator'),
            ('install', 'Add the indicator to the application menu'))
@@ -79,7 +80,7 @@ class Tray(Gtk.Application):
         self.run_ = None         # the running engine: its process, command line and what it last reported
         self.error = None        # why the engine is not running although the switch was on
         self.tries = 0; self.retry_id = 0
-        self.quitting = False; self.syncing = False; self.icon = None
+        self.quitting = False; self.syncing = False; self.icon = None; self.checking = False
 
     # ---- command line ----
 
@@ -121,6 +122,8 @@ class Tray(Gtk.Application):
                          lambda i, k=key: i.get_active() and not self.syncing and self.set(setting, k))
                 group = it.get_group(); items[key] = it
             return items
+        self.item_smart = add(Gtk.CheckMenuItem(label='Smart mode: respond to music, not to talking'),
+                              lambda i: self.syncing or self.set('smart', i.get_active()))
         add(Gtk.SeparatorMenuItem())
         self.item_rest = radios('backlight', REST)
         self.item_lit = add(Gtk.CheckMenuItem(label='Stay lit when nothing is playing'),
@@ -137,6 +140,7 @@ class Tray(Gtk.Application):
         self.ind.set_status(AppIndicator.IndicatorStatus.ACTIVE)
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             unix_signal_add(GLib.PRIORITY_HIGH, sig, self.on_signal)
+        GLib.timeout_add_seconds(2, self.watch_output)
         self.apply()
 
     def state(self):
@@ -152,6 +156,7 @@ class Tray(Gtk.Application):
         self.syncing = True
         self.item_on.set_active(on)
         if self.item_status.get_label() != text: self.item_status.set_label(text)
+        self.item_smart.set_active(self.cfg['smart'])
         self.item_sync[self.cfg['sync']].set_active(True)
         self.item_rest[self.cfg['backlight']].set_active(True)
         self.item_lit.set_active(self.cfg['lit_when_silent'])
@@ -193,6 +198,7 @@ class Tray(Gtk.Application):
         look = next(ms for key, ms, _ in SYNC if key == self.cfg['sync'])
         a = ['sudo', '-n', '/usr/bin/python3', '-I', '-B', ENGINE, 'live', '-v', '--while-pid', str(os.getpid())]
         if look: a += ['--lookahead-ms', str(look)]
+        if not self.cfg['smart']: a += ['--smart', 'off']
         if self.cfg['backlight'] == 'on': a += ['--backlight', 'on']
         elif not self.cfg['lit_when_silent']: a.append('--dark-when-silent')
         return a
@@ -208,7 +214,7 @@ class Tray(Gtk.Application):
 
     def start(self):
         r = types.SimpleNamespace(argv=self.argv(), t0=time.monotonic(), status=None, tail=[], buf=b'', stopping=False,
-                                  exited=False, eof=False, done=False, timer=0)
+                                  exited=False, eof=False, done=False, timer=0, sink=None)
         try: r.proc = Gio.Subprocess.new(r.argv, Gio.SubprocessFlags.STDERR_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE)
         except GLib.Error as e:
             self.error = e.message; return
@@ -221,6 +227,34 @@ class Tray(Gtk.Application):
         if r.stopping or r.exited: return
         r.stopping = True; r.proc.send_signal(signal.SIGTERM)          # sudo passes it on; the engine restores the LEDs and the audio output
         r.timer = GLib.timeout_add_seconds(5, self.on_slow_stop, r)
+
+    def watch_output(self):
+        """Every 2 s while the engine runs: is the default audio output still the one it was started for?"""
+        r = self.run_
+        if r and r.status and not r.stopping and not self.checking:
+            try:
+                p = Gio.Subprocess.new(['wpctl', 'inspect', '@DEFAULT_AUDIO_SINK@'],
+                                       Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+                p.communicate_utf8_async(None, None, self.on_output, r); self.checking = True
+            except GLib.Error: pass
+        return True
+
+    def on_output(self, p, result, r):
+        self.checking = False
+        try: out = p.communicate_utf8_finish(result)[1] or ''
+        except GLib.Error: return
+        m = re.search(r'node\.name = "([^"]+)"', out)
+        if m: self.output_is(r, m.group(1))
+
+    def output_is(self, r, name):
+        """The engine listens to the output that was the default when it started (through its delayed output, if it
+        delays). When another output becomes the default, it is restarted so that it follows."""
+        if r is not self.run_ or r.stopping: return
+        want = DELAY_SINK if '--lookahead-ms' in r.argv else r.sink
+        if want is None: r.sink = name
+        elif name != want:
+            print('audio output changed to', name, '- restarting the engine', file=sys.stderr)
+            self.stop()                                                # finish() starts it again, on the new output
 
     def on_slow_stop(self, r):
         r.timer = 0

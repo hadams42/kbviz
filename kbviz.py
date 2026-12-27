@@ -28,9 +28,14 @@ the earlier one only if it is clearly stronger and the earlier flash has not fir
 --events FILE writes one JSON line for every detected onset (and what was done with it), every flash, every hit
 dropped later, and the audio settings.
 
+Smart mode (--smart, on by default) keeps the response for music. Talking and other sound that is not music leave
+the backlight in its resting state. It goes by three things: whether a bass onset is a voice (the mid band is then
+much louder than the bass), whether the onsets keep a beat or the sound is continuous, and how sharp an attack is.
+
 kbviz-tray.py puts an on/off switch for live mode in the desktop panel.
 """
 import argparse, array, ctypes, glob, json, math, os, shutil, signal, subprocess, sys, time
+from operator import mul
 
 TICK = 10.2835e-3            # keyboard LED tick, measured with a rolling-shutter camera
 LATCH = 5.7e-3               # mean time from starting a write to the light changing (0.5 to 10.8 ms, phase unknown)
@@ -43,6 +48,16 @@ SPACING = 0.09               # flashes are kept this far apart: never more than 
 MERGE = 0.03                 # onsets closer than this are one event: first one's time, larger strength
 STRONGER = 1.3               # a later hit inside the spacing takes the flash only if it is this many times stronger
 CAL_QUANTUM = 512            # PipeWire buffer size at which the default speaker latency was measured
+# Smart mode: which onsets count as music (AudioFollower._judge). Values from measure/smart.py on speech and music.
+VOICE_BAL = -7.0             # a bass onset with the bass band this many dB under the mid band is a voice, not an instrument
+VOICE_RISE = -4.0            # ...unless the bass rose this much more than the mid band did (a kick under a held chord)
+VOICE_HIGH = -12.0           # ...or the high band is within this many dB of the mid band (a snare; a voiced sound is dull)
+VOICE_TAU = 2.0              # s, decay of the count of voice-like bass onsets
+SPEECH = 1.5                 # that count taken as speech: about one voiced syllable a second
+SPEECH_BAL = -3.0            # during speech a bass onset has to be this bass-heavy to count
+BEAT = 0.25                  # regularity of the onsets (0..1) taken as music with a beat
+STEADY = 0.12                # share of quiet blocks in 3 s under which the sound is continuous, and so music
+SHARP = 10.0                 # outside music a mid or high onset has to rise this many dB within two blocks
 
 
 def give_to_caller(path):
@@ -193,12 +208,47 @@ class Band:
         return hit, boost
 
 
+class Regularity:
+    """How periodic the onsets of the last 4 s are, 0..1. add() takes one block's onset strength. The value is the
+    autocorrelation of that envelope at the best period between 0.2 and 0.75 s, counting for each period the weaker
+    of its values at one and at two periods, so that two stray bangs do not pass for a beat. One sweep over the
+    periods takes about 0.7 s, two lags a block, to keep each block cheap."""
+    N = 388; L0 = 19; L1 = 146
+    def __init__(self):
+        self.buf = [0.0] * self.N; self.i = 0; self.a = self.b = 0.0; self.y = None; self.d = 0.0; self.lag = 0; self.r = {}
+        self.value = 0.0
+    def add(self, v):
+        self.buf[self.i] = (v + self.a + self.b) / 3; self.b = self.a; self.a = v      # three-block average: a beat may wobble by a block
+        self.i = (self.i + 1) % self.N
+        if self.y is None:                                 # start a sweep on a copy of the window
+            x = self.buf[self.i:] + self.buf[:self.i]; m = sum(x) / self.N
+            self.y = [u - m for u in x]; self.d = sum(map(mul, self.y, self.y)); self.lag = self.L0; self.r = {}
+            if self.d < 1e-6: self.value = 0.0; self.y = None
+            return
+        for _ in range(2):
+            l = self.lag; self.r[l] = sum(map(mul, self.y[l:], self.y)) / self.d; self.lag += 1
+            if self.lag > self.L1:
+                self.value = max(min(self.r[k], self.r[2 * k]) for k in range(self.L0, self.L1 // 2 + 1)); self.y = None
+                break
+
+
 class AudioFollower:
     """Mono 16 kHz samples in, one block at a time. feed() returns (hit strength, boost, sample index of the onset
     within the block); the glow and idle states are attributes. A hit inside the 90 ms spacing of the last one is
     not returned: its strength is left in spaced (with since, the time from the last hit), and the caller may
-    still flash it and say so with take()."""
-    def __init__(self):
+    still flash it and say so with take().
+
+    smart: only music gets a response. kind says what the sound is taken for: 'music' (the onsets keep a beat, or
+    the sound is continuous), 'speech' (voice-like bass onsets about once a second or more) or 'unknown'.
+    - A bass onset where the mid band is much louder than the bass, and the high band much weaker than the mid
+      band, is a voice and never counts. If the next block shows the bass after all (a kick whose click came
+      first) it counts one block late, and feed() gives its onset as a negative sample index.
+    - During speech nothing else counts either, except a clearly bass-heavy onset, and the light rests (idle).
+    - While the kind is unknown, mid and high onsets need a sharp attack; three seconds without a hit is idle.
+    - Glow is kept for music.
+    ignored lists what was turned down in the last block as (band, strength, why). raw is the strength of the
+    strongest onset before any of this (raw_idx its sample index), for timing the audio delay."""
+    def __init__(self, smart=True):
         self.a_lo = 1 - math.exp(-2 * math.pi * 150 / RATE)      # bass: two cascaded one-pole low-passes at 150 Hz
         self.a_hi = 1 - math.exp(-2 * math.pi * 2500 / RATE)     # treble: what is left above a 2.5 kHz low-pass
         self.l1 = self.l2 = self.m1 = 0.0
@@ -209,6 +259,42 @@ class AudioFollower:
         self.slow = -90.0; self.tpeak = -30.0; self.fpeak = -30.0; self.quiet = 1e9
         self.glow = False; self.idle = True; self.level_db = -120.0
         self.spaced = 0.0; self.since = 0.0; self.band = None
+        self.smart = smart; self.kind = 'unknown' if smart else None; self.ignored = []; self.raw = 0.0; self.raw_idx = 0
+        self.voice = 0.0; self.vk = math.exp(-(BLOCK / RATE) / VOICE_TAU); self.beat = Regularity()
+        self.qbuf = bytearray(round(3.0 * RATE / BLOCK)); self.qi = 0; self.qsum = 0; self.qfill = 0
+        self.db1 = self.db2 = (-120.0, -120.0, -120.0)     # band levels one and two blocks back
+        self.held = None; self.held_idx = 0; self.kept = [True, True, True]
+    def _judge(self, res, db, tot):
+        """Smart mode: turn down the onsets in res that are not music. Returns 'hold' when a bass onset is kept back
+        for one block, 'late' when the one kept back counts after all, else None."""
+        q = tot < self.fpeak - 20
+        self.qsum += q - self.qbuf[self.qi]; self.qbuf[self.qi] = q; self.qi = (self.qi + 1) % len(self.qbuf)
+        if self.qfill < len(self.qbuf): self.qfill += 1
+        self.beat.add(sum(min(30.0, max(0.0, db[b] - self.db1[b])) for b in range(3) if db[b] > -55))
+        self.voice *= self.vk
+        kind = 'music' if self.beat.value >= BEAT else 'speech' if self.voice >= SPEECH else \
+            'music' if self.qsum <= STEADY * self.qfill else 'unknown'
+        self.kind = kind; self.ignored = []; verdict = None
+        low = res[0]; bal = db[0] - db[1]
+        if self.held is not None:                          # the bass onset of the last block looked like a voice
+            s0 = self.held; self.held = None
+            if bal >= VOICE_BAL: low[0] = max(s0, low[1]); verdict = 'late'       # the bass came up behind the click: an instrument
+            else: self.voice += 1.0; self.ignored.append(('low', s0, 'voice'))
+            low[1] = 0.0
+        elif low[0] and bal < VOICE_BAL and db[2] - db[1] < VOICE_HIGH and (db[1] - self.db2[1]) - (db[0] - self.db2[0]) > VOICE_RISE:
+            self.held = low[0]; low[0] = 0.0; verdict = 'hold'
+        for b, name in enumerate(('low', 'mid', 'high')):
+            r = res[b]
+            if r[0]:
+                why = None
+                if kind == 'speech': why = 'speech' if b or bal < SPEECH_BAL else None
+                elif kind == 'unknown' and b and db[b] - self.db2[b] < SHARP: why = 'soft'
+                self.kept[b] = why is None
+                if why: self.ignored.append((name, r[0], why)); r[0] = 0.0
+            elif r[1] and not self.kept[b]: r[1] = 0.0      # no boost for an onset that was turned down
+        if verdict == 'hold': self.kept[0] = False
+        self.db2 = self.db1; self.db1 = db
+        return verdict
     def take(self, t, instead):
         """The caller flashes a spaced hit (detected at follower time t) after all: instead of the last hit, or
         because that one never lit up."""
@@ -229,15 +315,21 @@ class AudioFollower:
         tot = 10 * math.log10(el + em + eh + 1e-12); self.level_db = tot
         self.fpeak = max(tot, self.fpeak - 1.0 * dt, -45.0)
         loudness = max(0.0, min(1.0, (tot - (self.fpeak - 20)) / 20))      # mid-band hits are rated by overall loudness
-        res = (self.low.update(el, self.t, dt), self.mid.update(em, self.t, dt, loudness), self.high.update(eh, self.t, dt))
+        res = [list(self.low.update(el, self.t, dt)), list(self.mid.update(em, self.t, dt, loudness)), list(self.high.update(eh, self.t, dt))]
+        self.raw = max(r[0] for r in res); verdict = None
+        if self.smart:
+            verdict = self._judge(res, (10 * math.log10(el + 1e-12), 10 * math.log10(em + 1e-12), 10 * math.log10(eh + 1e-12)), tot)
         s = max(r[0] for r in res); boost = max(r[1] for r in res)
         self.band = ('low', 'mid', 'high')[max(range(3), key=lambda i: res[i][0])] if s else None
         self.spaced = 0.0; self.since = self.t - self.last_hit
         if s and self.since < SPACING: self.spaced, s = s, 0.0      # never more than about 11 flashes a second
         idx = 0
-        if s or self.spaced:                                        # where in the block the sound starts
+        if self.raw or s or self.spaced:                            # where in the block the sound starts
             thr = 0.3 * max(max(x), -min(x))
             idx = next((i for i, v in enumerate(x) if v > thr or v < -thr), 0)
+        self.raw_idx = idx
+        if verdict == 'hold': self.held_idx = idx
+        elif verdict == 'late' and self.band == 'low': idx = self.held_idx - n     # it began in the block before this one
         # idle: three seconds of silence hands the light back as a plain backlight
         self.quiet = self.quiet + dt if tot < -60 else 0.0
         self.idle = self.quiet > 3.0
@@ -248,6 +340,9 @@ class AudioFollower:
         self.hits = [h for h in self.hits if self.t - h < 1.5]
         if self.glow: self.glow = self.slow > self.tpeak - 16 and len(self.hits) < 3
         else: self.glow = self.slow > self.tpeak - 12 and self.t - self.last_hit > 0.8 and len(self.hits) < 3
+        if self.smart:
+            if self.kind != 'music': self.glow = False
+            if self.kind == 'speech' or (self.kind == 'unknown' and self.t - self.last_hit > 3.0): self.idle = True
         return s, boost, idx
 
 
@@ -400,9 +495,12 @@ def loopback_setting(extra, rate=48000, max_quantum=2048):
     gave 60.1, 98.9, 120.2 and 129.3 ms. That is the setting minus 21.33, 42.67, 42.67 and 42.67 ms, minus 0.55 ms
     each time: the loopback asks for a buffer of a third of its delay, rounded down to a power of two (2048
     samples at most), and shortens its delay line by that buffer, while this program's captures keep the real
-    buffer at 512 samples. One start gave a buffer (10.7 ms) more delay than this predicts; none gave less.
-    The delay actually in effect is measured while running, so an error here only changes how much look-ahead
-    there is, not where the flashes land."""
+    buffer at 512 samples. Some starts gave more delay than this predicts: 70.7 instead of 60 ms once, and about
+    151 instead of 120 ms once while other programs had audio streams open. That fits the loopback taking off
+    only the buffer the graph was already running at (512) when it started, which was not verified. No start
+    gave less. The delay actually in effect is measured while running (DelayTracker, anywhere from the
+    predicted delay up to the full setting), so the difference only changes how much look-ahead there is, not
+    where the flashes land."""
     for q in (64, 128, 256, 512, 1024, 2048):
         setting = extra + q / rate + 0.00055
         asked = max(1, int(setting * rate / 3))
@@ -446,21 +544,36 @@ def stop_delay(state):
 
 class DelayTracker:
     """The delay of the delayed output, measured: an onset heard in the delayed audio is matched to the onsets
-    heard earlier in the undelayed audio. The delay is the median of the last 25 matches."""
-    def __init__(self, guess): self.delay = guess; self.seen = []; self.stray = []
+    heard earlier in the undelayed audio. The delay is the median of the last 25 matches.
+
+    The delay can be anywhere from lo to hi: pw-loopback shortens its setting by the buffer the audio graph was
+    running at when it started, and that depends on what else was playing. Until a delay is locked, every pairing
+    inside that range is a candidate, and the delay is taken once four of the last six onsets agree on one within
+    2 ms. Once locked, an onset must match within 8 ms; six unmatched onsets in a row that agree on another delay
+    move the lock there."""
+    def __init__(self, guess, lo=None, hi=None):
+        self.delay = guess; self.seen = []; self.stray = []; self.locked = False
+        self.lo = guess - 0.03 if lo is None else lo; self.hi = guess + 0.03 if hi is None else hi
+    def _agreed(self, need):
+        """The pairings of the collected onsets that agree with one of the newest onset's, if `need` or more do."""
+        best = None
+        for c in self.stray[-1]:
+            near = [v for v in (min(w, key=lambda v: abs(v - c)) for w in self.stray) if abs(v - c) < 0.002]
+            if len(near) >= need and (best is None or len(near) > len(best)): best = near
+        return best
     def add(self, t_late, early):
         """Take in one onset of the delayed audio; True if it gave a measurement."""
-        d = self.delay; tol = 0.008 if len(self.seen) >= 5 else 0.03
-        m = [t_late - e for e in early if abs(t_late - e - d) < tol]
+        d = self.delay
+        m = [t_late - e for e in early if abs(t_late - e - d) < 0.008] if self.locked else None
         if m:
             self.seen.append(min(m, key=lambda v: abs(v - d))); del self.seen[:-25]; self.stray.clear()
-        elif len(self.seen) >= 5:
-            w = [t_late - e for e in early if abs(t_late - e - d) < 0.03]
+        else:
+            w = [t_late - e for e in early if self.lo <= t_late - e <= self.hi]
             if not w: return False
-            self.stray.append(min(w, key=lambda v: abs(v - d))); del self.stray[:-6]
-            if len(self.stray) < 6 or max(self.stray) - min(self.stray) > 0.002: return False
-            self.seen = self.stray; self.stray = []        # the same other delay six times running: the output's delay changed
-        else: return False
+            self.stray.append(w); del self.stray[:-6]
+            got = self._agreed(6 if self.locked else 4)
+            if not got: return False
+            self.seen = got; self.stray = []; self.locked = True
         self.delay = sorted(self.seen)[len(self.seen) // 2]
         return True
 
@@ -497,7 +610,7 @@ class Stream:
         if self.proc: self.proc.terminate()
 
 
-def live_source(args, tick, target, look, ref_target=None, guess=0.0, ev=None, sink=None):
+def live_source(args, tick, target, look, ref_target=None, guess=0.0, ev=None, sink=None, span=(None, None)):
     """look: seconds from a sound reaching this program to its flash. With ref_target (the real output behind the
     delay), look is measured instead: the same onsets are timed in the delayed audio, and the speakers' own latency
     is added. sink names the real output, whose buffer size is watched."""
@@ -507,10 +620,11 @@ def live_source(args, tick, target, look, ref_target=None, guess=0.0, ev=None, s
     watch = OutputWatch(sink)
     out_lat = args.output_latency_ms / 1000
     lit = args.backlight == 'on'
-    fol = AudioFollower(); reffol = AudioFollower() if ref else None; env = Envelope(tick, ev, lit)
-    stat = {'hits': 0, 'next': 1.0, 'blocks': 0, 'peak': -120.0, 'rushed': 0, 'id': 0, 'state': None, 'delay': None}
+    fol = AudioFollower(args.smart == 'on'); env = Envelope(tick, ev, lit)
+    reffol = AudioFollower(False) if ref else None         # the delay is timed on every onset, whatever it is
+    stat = {'hits': 0, 'next': 1.0, 'blocks': 0, 'peak': -120.0, 'rushed': 0, 'id': 0, 'state': None, 'delay': None, 'kind': None}
     early = []          # onset times seen in the undelayed audio, waiting to be matched in the delayed audio
-    trk = DelayTracker(guess)
+    trk = DelayTracker(guess, *span)
     cal = {'look': look}
     pend = None         # look-ahead: a hit held back one block so a louder second reading can be folded in
     last = None         # look-ahead: the strike booked for the latest accepted hit...
@@ -553,13 +667,15 @@ def live_source(args, tick, target, look, ref_target=None, guess=0.0, ev=None, s
             h, b, idx = fol.feed(x); stat['blocks'] += 1
             if fol.level_db > stat['peak']: stat['peak'] = fol.level_db
             c = h or fol.spaced
+            if fol.smart:
+                for band, s_no, why in fol.ignored: ev.add('ignored', n=n, t=round(t_blk, 6), band=band, s=round(s_no, 3), why=why)
+                if fol.kind != stat['kind']: stat['kind'] = fol.kind; ev.add('kind', n=n, kind=fol.kind)
+            if ref and fol.raw: early.append(t_blk + fol.raw_idx / RATE); del early[:-12]
             if look:
                 if pend:
                     if b > pend['s']: pend['s'] = b
                     commit(pend, n, t_abs); pend = None
-                if c:
-                    pend = onset(t_blk + idx / RATE, c, n, not h)
-                    if ref: early.append(pend['t']); del early[:-12]
+                if c: pend = onset(t_blk + idx / RATE, c, n, not h)
             else:                                          # no look-ahead: a flash that has started cannot be given away
                 boost = max(boost, b)
                 if h: cand = onset(t_blk + idx / RATE, h, n, False)
@@ -592,7 +708,7 @@ def live_source(args, tick, target, look, ref_target=None, guess=0.0, ev=None, s
                 print(f'process {args.while_pid} is gone', file=sys.stderr); return None
             if watch.poll(): ev.add('audio', n=n, quantum=watch.q, rate=watch.rate)
             if args.verbose:
-                extra = f'  rushed {stat["rushed"]}' if look else ''
+                extra = (f'  hears {fol.kind}' if fol.smart else '') + (f'  rushed {stat["rushed"]}' if look else '')
                 if ref: extra += f'  music delay {trk.delay * 1000:.1f} ms ({len(trk.seen)} measurements)'
                 if watch.q: extra += f'  buffer {watch.q}' + ('' if watch.q == CAL_QUANTUM else f' (speaker latency was calibrated at {CAL_QUANTUM})')
                 print(f'{t:7.1f}s  peak level {stat["peak"]:6.1f} dB  hits/s {stat["hits"]:2d}  audio blocks/s {stat["blocks"]:3d}  {state}{extra}', file=sys.stderr, flush=True)
@@ -621,6 +737,9 @@ def main():
     ap.add_argument('--stdin', action='store_true', help='live: read raw mono s16 16 kHz audio from stdin instead of running pw-record')
     ap.add_argument('--backlight', choices=('off', 'on'), default='off', help='resting state of the backlight. off (default): dark '
                     'between sounds, a beat flashes it on. on: lit between sounds and in silence, a beat blinks it off')
+    ap.add_argument('--smart', choices=('on', 'off'), default='on', help='live: on (default) responds to music only: a voice does '
+                    'not count as a bass hit, speech turns the response off until a beat or a continuous sound takes over, and '
+                    'other sound needs a sharp attack. off: every onset flashes')
     ap.add_argument('--no-glow', action='store_true', help='live: no half-level glow during loud passages without beats')
     ap.add_argument('--dark-when-silent', action='store_true', help='live, with --backlight off: keep the backlight off during silence instead of steady on')
     ap.add_argument('--seconds', type=float, default=0, help='live: stop after this many seconds')
@@ -638,20 +757,21 @@ def main():
         finally: ev.close()
         return
     kb = Keyboard()                                        # before the audio is rerouted: without the keyboard nothing else is worth starting
-    look = args.lookahead_ms / 1000; target = args.target; delay = None; ref = None; guess = 0.0; setting = None
+    look = args.lookahead_ms / 1000; target = args.target; delay = None; ref = None; guess = 0.0; setting = None; span = (None, None)
     if look:
         extra = look - args.output_latency_ms / 1000
         if extra > 0.001 and not args.stdin and not args.target:
             setting = loopback_setting(extra)
             delay = start_delay(setting); target = DELAY_SINK; ref = delay[2]; guess = extra
+            span = (extra - 0.003, setting + 0.001)        # least if the graph was idle at the start, most if it ran on a tiny buffer
         else:
             look = max(look, args.output_latency_ms / 1000)        # the output is slow enough already: only the light waits
     sink = None if args.stdin else ref or target or default_sink()   # the real output, whose buffer size is watched
     ev.add('start', lookahead_ms=look * 1000, output_latency_ms=args.output_latency_ms, sink=sink,
            loopback_setting_ms=None if setting is None else round(setting * 1000, 1), capture_latency='20ms', rate=RATE, block=BLOCK,
-           spacing_ms=SPACING * 1000, merge_ms=MERGE * 1000, stronger=STRONGER, calibrated_quantum=CAL_QUANTUM, **start)
+           spacing_ms=SPACING * 1000, merge_ms=MERGE * 1000, stronger=STRONGER, calibrated_quantum=CAL_QUANTUM, smart=args.smart, **start)
     try:
-        source, close = live_source(args, tick, target, look, ref, guess, ev, sink)   # capture starts before realtime priority is taken
+        source, close = live_source(args, tick, target, look, ref, guess, ev, sink, span)   # capture starts before realtime priority is taken
         try: run(source, tick, args.log, args.verbose, ev, kb, lit)
         finally: close()
     finally:

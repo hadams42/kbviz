@@ -36,6 +36,11 @@ for r in by.get('flash', []): dark[r['dark_ticks']] = dark.get(r['dark_ticks'], 
 print('  dark ticks placed before a flash: ' + ', '.join(f'{k} ticks x{v}' for k, v in sorted(dark.items())))
 e = by.get('end', [{}])[-1]
 if e: print(f"  {e.get('writes')} LED writes in {e.get('n')} ticks, {e.get('late')} started more than 0.4 ms late (worst {e.get('worst_us')} us)")
+if by.get('ignored'):
+    why = {}
+    for r in by['ignored']: why[(r['band'], r['why'])] = why.get((r['band'], r['why']), 0) + 1
+    print('  smart mode turned down: ' + ', '.join(f'{v} {b} ({w})' for (b, w), v in sorted(why.items())))
+if by.get('kind'): print('  taken for: ' + ' '.join(f"{r['kind']}@{r['n'] * by['clock'][0]['tick']:.1f}s" for r in by['kind']))
 if by.get('state'): print('  states: ' + ' '.join(f"{r['state']}@{r['n'] * by['clock'][0]['tick']:.1f}s" for r in by['state']))
 
 if len(sys.argv) > 2:
