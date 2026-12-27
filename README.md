@@ -13,9 +13,13 @@ Write-up of the light and audio sync work: https://claude.ai/artifact/Wh88qSULsg
     sudo python3 kbviz.py live -v                      # no delay, flashes trail the sound
     sudo python3 kbviz.py live --lookahead-ms 140 --backlight on   # backlight rests on, a beat blinks it off
     sudo python3 kbviz.py live --lookahead-ms 140 --smart off      # respond to every onset, talking included
+    sudo python3 kbviz.py live --lookahead-ms 140 --backlight-after-sunset=51.5,-0.1   # rests on from sunset to sunrise there
     sudo python3 kbviz.py demo                         # built-in pattern, no audio
 
-Stop it with SIGTERM or Ctrl-C. It restores the keyboard LEDs and the default audio output.
+Stop it with SIGTERM or Ctrl-C. It restores the keyboard LEDs and the default audio output. While it runs with a
+delay, its delayed output is the configured default, and PipeWire saves that. So the real output's name is also
+kept in `~/.local/state/kbviz/output`: a run that could not clean up (logout, power-off) leaves the delayed output
+configured, and the next start then plays into the output noted there instead of whatever PipeWire fell back to.
 `--output-latency-ms` (default 20) is the speaker latency, calibrated on the internal speakers at a 512-sample PipeWire buffer.
 The `-v` line shows the buffer the output is running at and says so when it is not 512.
 
@@ -57,22 +61,34 @@ per change of verdict (`kind`).
 it off for as long as it would otherwise have been lit, two ticks at least. The default, `off`, is dark between
 sounds with a flash on each beat; in silence it is steady on unless `--dark-when-silent` is given.
 
+`--backlight-after-sunset=LAT,LON` (with `--backlight off`) turns the resting state on at sunset and back off at
+sunrise at that place, on the tick, without a restart. The times come from the sunrise equation, worked out
+locally and good to about a minute; nothing is looked up. Degrees, north and east positive.
+
 ## Panel indicator
 
 `kbviz-tray.py` puts an icon in the GNOME panel (GTK 3 and the Ayatana indicator library, shown by the
-AppIndicator shell extension). Its menu has the on/off switch, smart mode, the backlight's resting state, whether
-it stays lit in silence, the amount of music delay, and start at login. On means the engine is running; off means it is not,
+AppIndicator shell extension). Its menu has the on/off switch, smart mode, the backlight's resting state, normally
+on from sunset to sunrise (on by default, with the next sunset or sunrise shown under it), whether it stays lit in
+silence, the amount of music delay, and start at login. On means the engine is running; off means it is not,
 so the music delay is gone as well.
 
     ./kbviz-tray.py --install        # add "Keyboard Light" to the application menu
     ./kbviz-tray.py                  # start it; a second start never opens a second icon
     ./kbviz-tray.py --on | --off | --toggle | --status | --quit
+    ./kbviz-tray.py --location 48.86,2.35   # place for the sunset times; --location auto to go back
 
 It starts the engine with `sudo -n`, so sudo must not ask for a password. If the engine ends on its own it is
 restarted up to three times, then the menu shows why it stopped. The engine gets `--while-pid` with the
 indicator's process id and exits when that process is gone. The engine listens to the audio output that was
 the default when it started; the indicator checks the default every 2 s and restarts the engine when another
-output has been chosen. Settings are in `~/.config/kbviz/settings.json`;
+output has been chosen.
+
+The place for the sunset times is the one given with `--location`, else the coordinates GNOME last stored for its
+night light, else the city of the system time zone from the tz database. The last is only as close as that city
+is: within one zone the sunset can differ by a quarter of an hour or more. The place is passed to the engine
+rounded to a tenth of a degree. The setting acts only while the visual response is on, since the engine is what
+drives the backlight. Settings are in `~/.config/kbviz/settings.json`;
 start at login is a file in `~/.config/autostart`.
 
 ## Layout

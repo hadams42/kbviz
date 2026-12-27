@@ -14,6 +14,7 @@ who called sudo.
 
 --backlight on turns the display over: the backlight rests on, in silence too, and each beat blinks it off for as
 long as it would otherwise have been lit (two ticks at least). The timing is the same.
+--backlight-after-sunset=LAT,LON does that from sunset to sunrise at a place, with the times worked out here.
 
 Look-ahead: without it a flash can only start after the sound has been detected, so it trails the music by a
 variable amount (more when a dark gap has to come first). With --lookahead-ms the default output is replaced, for
@@ -111,6 +112,57 @@ class Modulator:
         return 0
 
 
+def sun_day(n, lat, lon):
+    """Solar noon on day n at this longitude, as a Unix time, and the seconds from sunrise to that noon: 0 if the
+    sun stays down that day, 43200 if it stays up. n counts days from 2000-01-01 12:00 UTC; degrees, north and
+    east positive. This is the sunrise equation, good to about a minute: sunrise and sunset are the sun's upper
+    edge on a level horizon with standard refraction."""
+    j = n - lon / 360                                                  # mean solar noon, in days since that epoch
+    m = math.radians((357.5291 + 0.98560028 * j) % 360)                # mean anomaly
+    c = 1.9148 * math.sin(m) + 0.02 * math.sin(2 * m) + 0.0003 * math.sin(3 * m)
+    lam = math.radians((math.degrees(m) + c + 180 + 102.9372) % 360)   # ecliptic longitude
+    noon = 2451545.0 + j + 0.0053 * math.sin(m) - 0.0069 * math.sin(2 * lam)
+    sd = math.sin(lam) * math.sin(math.radians(23.4397)); cd = math.sqrt(1 - sd * sd)
+    phi = math.radians(max(-89.9, min(89.9, lat)))
+    x = (math.sin(math.radians(-0.833)) - math.sin(phi) * sd) / (math.cos(phi) * cd)
+    half = 0.0 if x >= 1 else 43200.0 if x <= -1 else math.acos(x) / (2 * math.pi) * 86400
+    return (noon - 2440587.5) * 86400, half
+
+
+def sun_state(now, lat, lon):
+    """(the sun is down, Unix time of the next sunrise or sunset) at Unix time now. The time is None when there is
+    neither within about a day (polar day or night)."""
+    n = round(now / 86400 + 2440587.5 - 2451545.0 + lon / 360)        # the solar day whose noon is nearest
+    up = []
+    for noon, half in (sun_day(k, lat, lon) for k in (n - 1, n, n + 1)):
+        if not half: continue
+        if up and noon - half - up[-1][1] < 120: up[-1][1] = noon + half     # days without a sunset run into each other
+        else: up.append([noon - half, noon + half])
+    edges = [t for span in up for t in span if t > now]
+    return not any(a <= now < b for a, b in up), min(edges) if edges and min(edges) < now + 100000 else None
+
+
+class Resting:
+    """Whether the backlight rests on: lit between sounds and in silence, with each beat blinking it off. Either
+    fixed, or with place = (latitude, longitude) by the sun there: on from sunset to sunrise. check() is called
+    before every tick; it is one comparison until the next sunrise or sunset, or ten minutes at most, so a
+    changed system clock is picked up."""
+    def __init__(self, on=False, place=None, ev=None, say=False):
+        self.lit = bool(on); self.place = None if on else place; self.due = 0.0 if self.place else math.inf
+        self.ev = ev; self.say = say; self.next = None
+    def check(self, n=0, now=None):
+        now = time.time() if now is None else now
+        if now < self.due: return
+        night, nxt = sun_state(now, *self.place)
+        first = self.due == 0.0; self.due = min(nxt or math.inf, now + 600)
+        if night == self.lit and nxt == self.next and not first: return
+        self.lit = night; self.next = nxt
+        if self.ev: self.ev.add('rest', n=n, backlight='on' if night else 'off', until=None if nxt is None else round(nxt))
+        if self.say:
+            till = '' if nxt is None else time.strftime(' until %H:%M', time.localtime(nxt + 30)) + (' (sunrise)' if night else ' (sunset)')
+            print(f'backlight rests {"on" if night else "off"}{till}', file=sys.stderr)
+
+
 class Envelope:
     """Hits become a full flash whose length carries the strength, then an exponential fade; glow is a steady half level.
     If the light is already up when a hit lands, a short dark gap goes first so the new flash reads as a fresh strike.
@@ -122,11 +174,13 @@ class Envelope:
     lights up, else None."""
     def __init__(self, tick=TICK, ev=None, lit=False):
         self.tick = tick; self.n = 0; self.gap = 0; self.hold = 0; self.level = 0.0; self.tau = 0.05
-        self.least = 2 if lit else 1                       # shown inverted, a one-tick dip in a lit backlight is hard to see
+        self.rest = lit if isinstance(lit, Resting) else Resting(lit)
         self.glow = 0.0; self.idle = False; self.recent = 0.0; self.age = 99; self.strength = 0.0
         self.pending = []                                  # [tick to flash on, strength, state, hit id]
         self.ev = ev or EventLog(); self.why = ''          # state: booked, set (gap decided), fired, drowned, replaced
         self.fresh = None; self.onset = None; self.dark = 0; self.cur = None
+    @property
+    def least(self): return 2 if self.rest.lit else 1      # shown inverted, a one-tick dip in a lit backlight is hard to see
     def _strike(self, s, hid=None):
         self.hold = max(self.least, round(6 * s))          # 1..6 ticks: a lone tick reads about 60% bright, 5+ reads full
         self.level = 1.0 if s >= 0.3 else 0.0              # weak hits are a bare spark with no tail
@@ -356,9 +410,9 @@ def wait_until(t):
 def run(source, tick=TICK, log=None, report=False, ev=None, kb=None, lit=False):
     """source(n, t, t_abs) is called shortly before each tick with the tick number, the time since start and the
     absolute (monotonic) time the tick will be written; it returns the Envelope to sample, or None to stop.
-    lit: the backlight rests on, and what would be light is shown as dark."""
+    lit: the backlight rests on, and what would be light is shown as dark. True, False or a Resting."""
     kb = kb or Keyboard(); mod = Modulator(); bits = []; cur = None; late = 0; worst = 0.0; writes = 0; n = 0
-    ev = ev or EventLog()
+    ev = ev or EventLog(); rest = lit if isinstance(lit, Resting) else Resting(lit)
     try: os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(5))
     except OSError: pass
     t0 = time.monotonic() + 0.05
@@ -366,10 +420,11 @@ def run(source, tick=TICK, log=None, report=False, ev=None, kb=None, lit=False):
     try:
         while True:
             wait_until(t0 + n * tick - 0.0035)             # decide as late as possible so audio is fresh
+            rest.check(n)                                  # sunset or sunrise may turn the resting state over
             env = source(n, n * tick, t0 + n * tick)
             if env is None: break
             b = mod.step(env.step())
-            if lit: b = 1 - b
+            if rest.lit: b = 1 - b
             if log: bits.append(b)
             wait_until(t0 + n * tick)
             lt = took = None
@@ -457,6 +512,30 @@ def find_sinks():
     return out
 
 
+def configured_sink():
+    """What `pw-metadata` prints for the default output the user configured (it survives restarts of PipeWire)."""
+    meta = shutil.which('pw-metadata')
+    return user_out([meta, '0', 'default.configured.audio.sink']) if meta else ''
+
+
+def remember_output(name=None):
+    """With a name: note the real output behind the delay, in the calling user's state directory, written as that
+    user. Without: the output noted by the last run, or None."""
+    user = os.environ.get('SUDO_USER', '') if os.geteuid() == 0 else ''
+    d = os.path.join(os.path.expanduser(f'~{user}'), '.local', 'state', 'kbviz')
+    if name is None:
+        try: return open(os.path.join(d, 'output')).read(300).strip() or None
+        except OSError: return None
+    user_out(['/bin/sh', '-c', 'mkdir -p "$1" && printf "%s\\n" "$2" > "$1/output"', 'sh', d, name])
+
+
+def real_output(name, sinks, configured, last):
+    """The output to play into: the default in effect (name), unless the configured default is still the delayed
+    output of a run that could not clean up (logout, power-off). Then the default in effect is only what PipeWire
+    fell back to, and the output that run noted (last) is taken if it still exists."""
+    return last if DELAY_SINK in configured and any(s[1] == last for s in sinks) else name
+
+
 def default_sink():
     info = user_out(['wpctl', 'inspect', '@DEFAULT_AUDIO_SINK@'])
     return next((l.split('"')[1] for l in info.splitlines() if 'node.name' in l and '"' in l), None)
@@ -512,9 +591,11 @@ def start_delay(delay_s):
     """Insert a virtual output that plays into the current default output after delay_s, and make it the default.
     Returns what stop_delay() needs to undo it."""
     name = default_sink()
-    sinks = find_sinks(); old = next((s for s in sinks if s[1] == name), None)
-    if not old: sys.exit('could not identify the default audio output')
+    sinks = find_sinks()
     if name == DELAY_SINK: sys.exit('the delayed output from another kbviz run is still the default; stop that run first')
+    name = real_output(name, sinks, configured_sink(), remember_output())
+    old = next((s for s in sinks if s[1] == name), None)
+    if not old: sys.exit('could not identify the default audio output')
     desc = old[2].replace('"', '') or 'output'
     proc = subprocess.Popen(
         ['pw-loopback', '-n', 'kbviz-delay', '--delay', f'{delay_s:.4f}', '-P', name,
@@ -529,16 +610,23 @@ def start_delay(delay_s):
             if new: break
         else: sys.exit('the delayed output did not appear')
         user_out(['wpctl', 'set-default', str(new[0])])
+        remember_output(name)
     except BaseException:                                  # also a stop signal that arrives during start-up
         stop_delay(state); raise
     return state
 
 
 def stop_delay(state):
-    proc, old_id, _ = state
-    if DELAY_SINK in user_out(['wpctl', 'inspect', '@DEFAULT_AUDIO_SINK@']):       # leave it alone if the user picked another output meanwhile
-        user_out(['wpctl', 'set-default', str(old_id)])    # hand playback back first, then remove the virtual output
-        time.sleep(0.2)
+    """Hand the default back to the output it was before, unless the user picked another one meanwhile. The
+    configured default is looked at as well as the one in effect: when the virtual output is already gone (its
+    pw-loopback was stopped first, as happens when a service manager stops everything at once), the one in effect
+    is whatever PipeWire fell back to, and the configured one still names the virtual output."""
+    proc, old_id, old_name = state
+    meta = shutil.which('pw-metadata')
+    if DELAY_SINK in configured_sink() or DELAY_SINK in user_out(['wpctl', 'inspect', '@DEFAULT_AUDIO_SINK@']):
+        if meta: user_out([meta, '0', 'default.configured.audio.sink', json.dumps({'name': old_name}), 'Spa:String:JSON'])
+        else: user_out(['wpctl', 'set-default', str(old_id)])
+        time.sleep(0.2)                                    # playback moves back first, then the virtual output goes
     proc.terminate()
 
 
@@ -610,7 +698,7 @@ class Stream:
         if self.proc: self.proc.terminate()
 
 
-def live_source(args, tick, target, look, ref_target=None, guess=0.0, ev=None, sink=None, span=(None, None)):
+def live_source(args, tick, target, look, ref_target=None, guess=0.0, ev=None, sink=None, span=(None, None), rest=None):
     """look: seconds from a sound reaching this program to its flash. With ref_target (the real output behind the
     delay), look is measured instead: the same onsets are timed in the delayed audio, and the speakers' own latency
     is added. sink names the real output, whose buffer size is watched."""
@@ -619,8 +707,8 @@ def live_source(args, tick, target, look, ref_target=None, guess=0.0, ev=None, s
     ref = Stream(open_capture(ref_target, 'kbviz-ref')) if ref_target else None
     watch = OutputWatch(sink)
     out_lat = args.output_latency_ms / 1000
-    lit = args.backlight == 'on'
-    fol = AudioFollower(args.smart == 'on'); env = Envelope(tick, ev, lit)
+    rest = rest or Resting(args.backlight == 'on')
+    fol = AudioFollower(args.smart == 'on'); env = Envelope(tick, ev, rest)
     reffol = AudioFollower(False) if ref else None         # the delay is timed on every onset, whatever it is
     stat = {'hits': 0, 'next': 1.0, 'blocks': 0, 'peak': -120.0, 'rushed': 0, 'id': 0, 'state': None, 'delay': None, 'kind': None}
     early = []          # onset times seen in the undelayed audio, waiting to be matched in the delayed audio
@@ -700,7 +788,7 @@ def live_source(args, tick, target, look, ref_target=None, guess=0.0, ev=None, s
                     if stat['delay'] is None or abs(trk.delay - stat['delay']) >= 0.0002:
                         stat['delay'] = trk.delay; ev.add('delay', n=n, ms=round(trk.delay * 1000, 2), samples=len(trk.seen))
         env.glow = 0.5 if (fol.glow and not args.no_glow) else 0.0
-        env.idle = fol.idle and not args.dark_when_silent and not lit     # resting on: silence is level 0, which is shown lit
+        env.idle = fol.idle and not args.dark_when_silent and not rest.lit     # resting on: silence is level 0, which is shown lit
         state = 'idle' if fol.idle else 'glow' if fol.glow else 'active'
         if state != stat['state']: stat['state'] = state; ev.add('state', n=n, state=state)
         if t >= stat['next']:
@@ -721,6 +809,14 @@ def live_source(args, tick, target, look, ref_target=None, guess=0.0, ev=None, s
     return source, close
 
 
+def place(text):
+    """LAT,LON from the command line."""
+    try: lat, lon = (float(v) for v in text.split(','))
+    except ValueError: raise argparse.ArgumentTypeError('expected LAT,LON in degrees, such as 51.5,-0.1')
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180): raise argparse.ArgumentTypeError('latitude is -90 to 90, longitude -180 to 180')
+    return lat, lon
+
+
 def main():
     ap = argparse.ArgumentParser(description='Keyboard backlight visualizer for a one-bit Scroll Lock backlight.')
     ap.add_argument('mode', nargs='?', default='demo', choices=('demo', 'live'))
@@ -737,6 +833,9 @@ def main():
     ap.add_argument('--stdin', action='store_true', help='live: read raw mono s16 16 kHz audio from stdin instead of running pw-record')
     ap.add_argument('--backlight', choices=('off', 'on'), default='off', help='resting state of the backlight. off (default): dark '
                     'between sounds, a beat flashes it on. on: lit between sounds and in silence, a beat blinks it off')
+    ap.add_argument('--backlight-after-sunset', type=place, metavar='LAT,LON', help='with --backlight off: rest on from sunset to '
+                    'sunrise at this latitude and longitude (degrees, north and east positive; write a negative latitude as '
+                    '--backlight-after-sunset=-33.9,151.2). The times are worked out here, nothing is looked up')
     ap.add_argument('--smart', choices=('on', 'off'), default='on', help='live: on (default) responds to music only: a voice does '
                     'not count as a bass hit, speech turns the response off until a beat or a continuous sound takes over, and '
                     'other sound needs a sharp attack. off: every onset flashes')
@@ -747,13 +846,14 @@ def main():
     ap.add_argument('-v', '--verbose', action='store_true', help='live: print level and hit counts once a second')
     args = ap.parse_args()
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))  # a stop at any point, start-up included, runs the cleanup below
-    tick = args.tick_ms / 1000; lit = args.backlight == 'on'
+    tick = args.tick_ms / 1000
     ev = EventLog(args.events)
+    rest = Resting(args.backlight == 'on', args.backlight_after_sunset, ev, args.verbose)
     start = dict(t=round(time.monotonic(), 6), mode=args.mode, argv=sys.argv[1:], tick_ms=tick * 1000, latch_ms=LATCH * 1000,
                  backlight=args.backlight)
     if args.mode == 'demo':
         ev.add('start', **start)
-        try: run(demo_source(tick, lit), tick, args.log, False, ev, None, lit)
+        try: run(demo_source(tick, rest), tick, args.log, False, ev, None, rest)
         finally: ev.close()
         return
     kb = Keyboard()                                        # before the audio is rerouted: without the keyboard nothing else is worth starting
@@ -771,8 +871,8 @@ def main():
            loopback_setting_ms=None if setting is None else round(setting * 1000, 1), capture_latency='20ms', rate=RATE, block=BLOCK,
            spacing_ms=SPACING * 1000, merge_ms=MERGE * 1000, stronger=STRONGER, calibrated_quantum=CAL_QUANTUM, smart=args.smart, **start)
     try:
-        source, close = live_source(args, tick, target, look, ref, guess, ev, sink, span)   # capture starts before realtime priority is taken
-        try: run(source, tick, args.log, args.verbose, ev, kb, lit)
+        source, close = live_source(args, tick, target, look, ref, guess, ev, sink, span, rest)   # capture starts before realtime priority is taken
+        try: run(source, tick, args.log, args.verbose, ev, kb, rest)
         finally: close()
     finally:
         if delay: stop_delay(delay)
